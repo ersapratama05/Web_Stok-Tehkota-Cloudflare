@@ -8,8 +8,17 @@ const CACHE_RECORDS_KEY = 'tehkota_cached_records';
 export interface SyncQueueItem {
   id: string;
   action: 'save_record';
-  record: RekapRecord;
+  record: RekapRecord & {
+    expectedUpdatedAt?: string;
+    clientId?: string;
+    deviceId?: string;
+    clientMutationId?: string;
+  };
   queuedAt: string;
+  clientMutationId?: string;
+  clientId?: string;
+  deviceId?: string;
+  baseUpdatedAt?: string;
 }
 
 export function saveLocalDraft(branch: string, date: string, record: Partial<RekapRecord>): void {
@@ -62,22 +71,36 @@ export function clearBranchDrafts(branch: string): void {
   }
 }
 
-export function addToSyncQueue(record: RekapRecord): void {
+export function addToSyncQueue(
+  record: RekapRecord & {
+    expectedUpdatedAt?: string;
+    clientId?: string;
+    deviceId?: string;
+    clientMutationId?: string;
+  }
+): string | null {
   try {
     const raw = localStorage.getItem(SYNC_QUEUE_KEY);
     const queue: SyncQueueItem[] = raw ? JSON.parse(raw) : [];
     const filtered = queue.filter(
       (q) => q.record.id !== record.id && !(q.record.branch === record.branch && q.record.date === record.date)
     );
+    const queueId = `sync_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     filtered.push({
-      id: `sync_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      id: queueId,
       action: 'save_record',
       record,
       queuedAt: new Date().toISOString(),
+      clientMutationId: record.clientMutationId,
+      clientId: record.clientId,
+      deviceId: record.deviceId,
+      baseUpdatedAt: record.expectedUpdatedAt,
     });
     localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(filtered));
+    return queueId;
   } catch (err) {
     console.error('Failed to add to sync queue:', err);
+    return null;
   }
 }
 
@@ -126,6 +149,47 @@ export function removeSyncQueueIds(ids: string[]): void {
   }
 }
 
+export function removeSyncQueueByMutationId(mutationId: string | null | undefined): void {
+  if (!mutationId) return;
+  try {
+    const queue = getSyncQueue();
+    if (queue.length === 0) return;
+    const remaining = queue.filter(
+      (q) => q.clientMutationId !== mutationId && q.record?.clientMutationId !== mutationId
+    );
+    if (remaining.length === queue.length) return;
+    if (remaining.length === 0) {
+      localStorage.removeItem(SYNC_QUEUE_KEY);
+    } else {
+      localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(remaining));
+    }
+  } catch (err) {
+    console.warn('Failed to remove sync queue item by mutationId:', err);
+  }
+}
+
+export function removeSyncQueueIfNotNewer(branch: string, date: string, cutoffIso: string): void {
+  try {
+    const cutoffMs = new Date(cutoffIso).getTime();
+    if (Number.isNaN(cutoffMs)) return;
+    const queue = getSyncQueue();
+    if (queue.length === 0) return;
+    const remaining = queue.filter((q) => {
+      if (q.record?.branch !== branch || q.record?.date !== date) return true;
+      const queuedMs = new Date(q.queuedAt || 0).getTime();
+      return !Number.isNaN(queuedMs) && queuedMs > cutoffMs;
+    });
+    if (remaining.length === queue.length) return;
+    if (remaining.length === 0) {
+      localStorage.removeItem(SYNC_QUEUE_KEY);
+    } else {
+      localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(remaining));
+    }
+  } catch (err) {
+    console.warn('Failed to prune older sync queue item:', err);
+  }
+}
+
 export function clearSyncQueue(): void {
   try {
     localStorage.removeItem(SYNC_QUEUE_KEY);
@@ -156,6 +220,16 @@ export function saveRecordToLocal(record: RekapRecord): void {
     const existing = getCachedRecords();
     const idx = existing.findIndex((r) => r.id === record.id || (r.branch === record.branch && r.date === record.date));
     if (idx >= 0) {
+      const prevUpdatedMs = new Date(existing[idx].updatedAt || 0).getTime();
+      const nextUpdatedMs = new Date(record.updatedAt || 0).getTime();
+      // Prevent stale SSE/poll echoes from regressing a newer cached record
+      if (
+        Number.isFinite(prevUpdatedMs) &&
+        Number.isFinite(nextUpdatedMs) &&
+        prevUpdatedMs > nextUpdatedMs
+      ) {
+        return;
+      }
       existing[idx] = record;
     } else {
       existing.unshift(record);

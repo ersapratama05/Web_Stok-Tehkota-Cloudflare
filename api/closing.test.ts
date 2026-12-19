@@ -4558,6 +4558,386 @@ test('Cloudflare Workers bootstrap: tabel dibuat bila belum ada, tk_users kosong
   }
 });
 
+test('Multi-device conflict guard, same-session multi-tab, idempotency & offline reconnect /api/sync (Sompok & Suyudono)', async (t) => {
+  const store: MemoryStore = {
+    records: [],
+    auditLogs: [],
+    closingLogs: [],
+    meta: {},
+    locks: new Map(),
+  };
+  attachInMemoryDbMock(t, store);
+
+  const sompokUser = {
+    id: 'usr_sompok_mc',
+    username: 'kasir.sompok',
+    passwordHash: 'x',
+    name: 'Kasir Sompok',
+    email: 'sompok@tehkota.com',
+    role: 'kasir' as const,
+    branch: 'Sompok' as const,
+    active: true,
+  };
+  const suyudonoUser = {
+    id: 'usr_suyudono_mc',
+    username: 'kasir.suyudono',
+    passwordHash: 'x',
+    name: 'Kasir Suyudono',
+    email: 'suyudono@tehkota.com',
+    role: 'kasir' as const,
+    branch: 'Suyudono' as const,
+    active: true,
+  };
+  const ownerUser = {
+    id: 'usr_owner_mc',
+    username: 'owner',
+    passwordHash: 'x',
+    name: 'Owner Teh Kota',
+    email: 'owner@tehkota.com',
+    role: 'admin' as const,
+    branch: 'All' as const,
+    active: true,
+  };
+
+  t.mock.method(db, 'init', async () => {});
+  t.mock.method(db, 'getUserById', async (id: string) => {
+    if (id === sompokUser.id) return sompokUser;
+    if (id === suyudonoUser.id) return suyudonoUser;
+    if (id === ownerUser.id) return ownerUser;
+    return undefined;
+  });
+  t.mock.method(db, 'getRecordById', async (id: string) => {
+    const found = store.records.find((r) => r.id === id);
+    return found ? structuredClone(found) : undefined;
+  });
+  t.mock.method(db, 'getAuditLogs', async () => store.auditLogs.map((a) => structuredClone(a)));
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const sompokToken = signSessionToken(sompokUser);
+  const suyudonoToken = signSessionToken(suyudonoUser);
+  const ownerToken = signSessionToken(ownerUser);
+  const baseStocks = createInitialStockRows({ CUP: 100 });
+  const gulaOk = { gulaAmbil: 5, gulaKemarin: 2, sisaGula: 3, gulaCair: 1, habisGula: 3 };
+
+  try {
+    // 1. Autosave normal (Sompok, dev_a, tab_1) -> T1
+    const r1 = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sompokToken}`,
+        'X-Client-Id': 'tab_1',
+        'X-Device-Id': 'dev_a',
+      },
+      body: JSON.stringify({
+        branch: 'Sompok',
+        date: '2026-12-19',
+        status: 'draft',
+        isAutosave: true,
+        clientMutationId: 'mut_1',
+        stocks: baseStocks,
+        omsetAkhir: 100000,
+        gulaDetail: gulaOk,
+      }),
+    });
+    assert.equal(r1.status, 200);
+    const d1 = await r1.json();
+    const t1 = d1.record.updatedAt;
+    assert.equal(d1.record.lastClientId, 'tab_1');
+    assert.equal(d1.record.lastDeviceId, 'dev_a');
+    assert.equal(d1.record.lastMutationId, 'mut_1');
+
+    // 2. Idempotent retry of mut_1 after simulated dropped response -> 200 deduplicated (NO 409)
+    const r1Retry = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sompokToken}`,
+        'X-Client-Id': 'tab_1',
+        'X-Device-Id': 'dev_a',
+      },
+      body: JSON.stringify({
+        branch: 'Sompok',
+        date: '2026-12-19',
+        status: 'draft',
+        isAutosave: true,
+        clientMutationId: 'mut_1',
+        stocks: baseStocks,
+        omsetAkhir: 100000,
+        gulaDetail: gulaOk,
+      }),
+    });
+    assert.equal(r1Retry.status, 200);
+    const d1Retry = await r1Retry.json();
+    assert.equal(d1Retry.deduplicated, true);
+
+    // 3. Manual save queued after autosave using fresh updatedAt T1 -> T2
+    const r2 = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sompokToken}`,
+        'X-Client-Id': 'tab_1',
+        'X-Device-Id': 'dev_a',
+      },
+      body: JSON.stringify({
+        branch: 'Sompok',
+        date: '2026-12-19',
+        status: 'draft',
+        isAutosave: false,
+        expectedUpdatedAt: t1,
+        clientMutationId: 'mut_2',
+        stocks: baseStocks,
+        omsetAkhir: 250000,
+        gulaDetail: gulaOk,
+      }),
+    });
+    assert.equal(r2.status, 200);
+    const d2 = await r2.json();
+    const t2 = d2.record.updatedAt;
+
+    // 4. Two tabs from same session (dev_a, tab_2, same user) saving with stale T1 -> NO false multi-device 409
+    const rTab2 = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sompokToken}`,
+        'X-Client-Id': 'tab_2',
+        'X-Device-Id': 'dev_a',
+      },
+      body: JSON.stringify({
+        branch: 'Sompok',
+        date: '2026-12-19',
+        status: 'draft',
+        isAutosave: false,
+        expectedUpdatedAt: t1,
+        clientMutationId: 'mut_3',
+        stocks: baseStocks,
+        omsetAkhir: 300000,
+        gulaDetail: gulaOk,
+      }),
+    });
+    assert.equal(rTab2.status, 200, 'Dua tab dari sesi/perangkat & user yang sama tidak boleh kena 409 palsu');
+    const dTab2 = await rTab2.json();
+    const t3 = dTab2.record.updatedAt;
+
+    // 5a. External device (dev_b) with stale T2 -> MUST return 409 concurrent_edit
+    const rExtDev = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sompokToken}`,
+        'X-Client-Id': 'tab_ext',
+        'X-Device-Id': 'dev_b',
+      },
+      body: JSON.stringify({
+        branch: 'Sompok',
+        date: '2026-12-19',
+        status: 'draft',
+        isAutosave: false,
+        expectedUpdatedAt: t2,
+        clientMutationId: 'mut_ext',
+        stocks: baseStocks,
+        omsetAkhir: 99999,
+        gulaDetail: gulaOk,
+      }),
+    });
+    assert.equal(rExtDev.status, 409, 'Perangkat berbeda dengan timestamp usang wajib HTTP 409');
+    assert.equal((await rExtDev.json()).conflictType, 'concurrent_edit');
+
+    // 5b. Different user (Owner) on SAME device (dev_a) with stale T2 -> MUST return 409 concurrent_edit
+    const rDiffUser = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ownerToken}`,
+        'X-Client-Id': 'tab_owner',
+        'X-Device-Id': 'dev_a',
+      },
+      body: JSON.stringify({
+        branch: 'Sompok',
+        date: '2026-12-19',
+        status: 'draft',
+        isAutosave: false,
+        expectedUpdatedAt: t2,
+        clientMutationId: 'mut_owner_stale',
+        stocks: baseStocks,
+        omsetAkhir: 88888,
+        gulaDetail: gulaOk,
+      }),
+    });
+    assert.equal(rDiffUser.status, 409, 'Pengguna berbeda dengan timestamp usang tetap wajib HTTP 409');
+    assert.equal((await rDiffUser.json()).conflictType, 'concurrent_edit');
+
+    // 6a. Offline queue reconnect: superseded older item from SAME device & user -> skippedSuperseded (NOT conflict)
+    const olderQueuedAt = new Date(new Date(t3).getTime() - 10_000).toISOString();
+    const syncSuperseded = await fetch(`${baseUrl}/api/sync`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sompokToken}`,
+        'X-Client-Id': 'tab_1',
+        'X-Device-Id': 'dev_a',
+      },
+      body: JSON.stringify({
+        clientId: 'tab_1',
+        deviceId: 'dev_a',
+        queue: [
+          {
+            id: 'q_sup_1',
+            action: 'save_record',
+            queuedAt: olderQueuedAt,
+            clientId: 'tab_1',
+            deviceId: 'dev_a',
+            clientMutationId: 'mut_old_offline',
+            record: { ...d1.record, expectedUpdatedAt: t1, omsetAkhir: 111000 },
+          },
+        ],
+      }),
+    });
+    assert.equal(syncSuperseded.status, 200);
+    const supData = await syncSuperseded.json();
+    assert.equal(supData.skippedSuperseded, 1);
+    assert.equal(supData.skippedConflict, 0);
+    assert.equal(store.records.find((r) => r.branch === 'Sompok' && r.date === '2026-12-19')?.omsetAkhir, 300000);
+
+    // 6b. Offline queue reconnect: newer edit from SAME device & user (even with stale expectedUpdatedAt) -> synced cleanly
+    const newerQueuedAt = new Date(new Date(t3).getTime() + 10_000).toISOString();
+    const syncNewerSameDev = await fetch(`${baseUrl}/api/sync`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sompokToken}`,
+        'X-Client-Id': 'tab_1',
+        'X-Device-Id': 'dev_a',
+      },
+      body: JSON.stringify({
+        clientId: 'tab_1',
+        deviceId: 'dev_a',
+        queue: [
+          {
+            id: 'q_new_1',
+            action: 'save_record',
+            queuedAt: newerQueuedAt,
+            clientId: 'tab_1',
+            deviceId: 'dev_a',
+            clientMutationId: 'mut_new_offline',
+            record: { ...d1.record, expectedUpdatedAt: t1, omsetAkhir: 375000 },
+          },
+        ],
+      }),
+    });
+    assert.equal(syncNewerSameDev.status, 200);
+    const newerData = await syncNewerSameDev.json();
+    assert.equal(newerData.synced, 1);
+    assert.equal(newerData.skippedConflict, 0);
+    assert.equal(store.records.find((r) => r.branch === 'Sompok' && r.date === '2026-12-19')?.omsetAkhir, 375000);
+
+    // 6c. Offline queue reconnect: stale edit from EXTERNAL device (dev_b) -> skippedConflict = 1
+    const syncExtConflict = await fetch(`${baseUrl}/api/sync`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sompokToken}`,
+        'X-Client-Id': 'tab_ext',
+        'X-Device-Id': 'dev_b',
+      },
+      body: JSON.stringify({
+        clientId: 'tab_ext',
+        deviceId: 'dev_b',
+        queue: [
+          {
+            id: 'q_ext_1',
+            action: 'save_record',
+            queuedAt: olderQueuedAt,
+            clientId: 'tab_ext',
+            deviceId: 'dev_b',
+            clientMutationId: 'mut_ext_offline',
+            record: { ...d1.record, expectedUpdatedAt: t1, omsetAkhir: 55000 },
+          },
+        ],
+      }),
+    });
+    assert.equal(syncExtConflict.status, 200);
+    const extData = await syncExtConflict.json();
+    assert.equal(extData.skippedConflict, 1);
+    assert.equal(store.records.find((r) => r.branch === 'Sompok' && r.date === '2026-12-19')?.omsetAkhir, 375000);
+
+    // 7. Suyudono follows the exact same multi-tab & external-device rules
+    const sy1 = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${suyudonoToken}`,
+        'X-Client-Id': 'sy_tab_1',
+        'X-Device-Id': 'dev_sy_1',
+      },
+      body: JSON.stringify({
+        branch: 'Suyudono',
+        date: '2026-12-19',
+        status: 'draft',
+        isAutosave: true,
+        clientMutationId: 'sy_mut_1',
+        stocks: baseStocks,
+        omsetAkhir: 120000,
+        gulaDetail: gulaOk,
+      }),
+    });
+    assert.equal(sy1.status, 200);
+    const syD1 = await sy1.json();
+
+    const syTab2 = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${suyudonoToken}`,
+        'X-Client-Id': 'sy_tab_2',
+        'X-Device-Id': 'dev_sy_1',
+      },
+      body: JSON.stringify({
+        branch: 'Suyudono',
+        date: '2026-12-19',
+        status: 'draft',
+        isAutosave: false,
+        expectedUpdatedAt: syD1.record.updatedAt,
+        clientMutationId: 'sy_mut_2',
+        stocks: baseStocks,
+        omsetAkhir: 220000,
+        gulaDetail: gulaOk,
+      }),
+    });
+    assert.equal(syTab2.status, 200);
+
+    const syExt = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${suyudonoToken}`,
+        'X-Client-Id': 'sy_tab_other',
+        'X-Device-Id': 'dev_sy_2',
+      },
+      body: JSON.stringify({
+        branch: 'Suyudono',
+        date: '2026-12-19',
+        status: 'draft',
+        isAutosave: false,
+        expectedUpdatedAt: syD1.record.updatedAt,
+        clientMutationId: 'sy_mut_ext',
+        stocks: baseStocks,
+        omsetAkhir: 90000,
+        gulaDetail: gulaOk,
+      }),
+    });
+    assert.equal(syExt.status, 409);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+
 
 
 

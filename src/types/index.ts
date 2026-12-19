@@ -92,6 +92,10 @@ export interface RekapRecord {
   createdBy: string; // user id or name
   lastEditedBy?: string; // User who last modified the record
   lastEditedAt?: string; // Timestamp of last modification
+  lastEditedByUserId?: string; // Authenticated user ID of last editor
+  lastClientId?: string; // Tab/instance ID of last mutation
+  lastDeviceId?: string; // Persistent browser/device ID of last mutation
+  lastMutationId?: string; // Idempotency key for last mutation
   revisionCount?: number; // Number of revisions/edits
   status: RekapStatus;
   closedBySystem?: boolean;

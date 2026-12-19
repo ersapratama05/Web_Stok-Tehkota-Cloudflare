@@ -12,6 +12,7 @@ import {
 } from '../utils/storage';
 import { apiFetch } from '../utils/api';
 import { getJakartaTimeStr } from '../utils/calculations';
+import { getRecordKey, recordSaveCoordinator } from '../utils/saveCoordinator';
 
 export type CentralSyncStatus = 'connected' | 'saving' | 'saved' | 'offline' | 'error';
 
@@ -115,6 +116,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const queueFailCountRef = useRef<number>(0);
   const nextQueueRetryAtRef = useRef<number>(0);
   const queueAutoPausedRef = useRef<boolean>(false);
+  const busyRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const skippedInitialAuthMeRef = useRef<boolean>(false);
   const skipImmediatePollOnLoginRef = useRef<boolean>(false);
   const sseUnsupportedRef = useRef<boolean>(readInitialSseUnsupported());
@@ -255,30 +257,70 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           } else if (Array.isArray(json.records) && json.records.length > 0) {
             if (!wasInitialized) {
               setCachedRecords(json.records);
+              for (const rec of json.records) {
+                if (
+                  rec?.branch &&
+                  rec?.date &&
+                  rec?.updatedAt &&
+                  (recordSaveCoordinator.isSameTabEvent({ record: rec }) ||
+                    recordSaveCoordinator.isSameDeviceEvent({ record: rec }))
+                ) {
+                  recordSaveCoordinator.setKnownUpdatedAt(getRecordKey(rec.branch, rec.date), rec.updatedAt);
+                }
+              }
             } else {
+              let hasExternalUpdate = false;
+              let latestExternal: any = null;
+              let allFromSelf = true;
+              let allFromSameDevice = true;
               for (const rec of json.records) {
                 saveRecordToLocal(rec);
+                const fromSelf = recordSaveCoordinator.isSameTabEvent({ record: rec });
+                const fromSameDevice = recordSaveCoordinator.isSameDeviceEvent({ record: rec });
+                if ((fromSelf || fromSameDevice) && rec?.branch && rec?.date && rec?.updatedAt) {
+                  recordSaveCoordinator.setKnownUpdatedAt(getRecordKey(rec.branch, rec.date), rec.updatedAt);
+                }
+                if (!fromSelf) allFromSelf = false;
+                if (!fromSameDevice) {
+                  allFromSameDevice = false;
+                  hasExternalUpdate = true;
+                  if (!latestExternal || (rec?.status !== 'draft' && latestExternal?.status === 'draft')) {
+                    latestExternal = rec;
+                  }
+                }
               }
-              const latest = json.records[0];
-              if (latest && latest.status !== 'draft') {
-                const editor = latest?.lastEditedBy || latest?.createdBy || 'Perangkat lain';
+              if (hasExternalUpdate && latestExternal && latestExternal.status !== 'draft') {
+                const editor = latestExternal?.lastEditedBy || latestExternal?.createdBy || 'Perangkat lain';
                 setSyncNotice(
-                  `Data terbaru Cabang ${latest.branch} (${latest.date}) diperbarui oleh ${editor}.`
+                  `Data terbaru Cabang ${latestExternal.branch} (${latestExternal.date}) diperbarui oleh ${editor}.`
                 );
                 setTimeout(() => setSyncNotice(null), 5000);
               }
+              window.dispatchEvent(
+                new CustomEvent('tehkota:sync-record', {
+                  detail: {
+                    event: 'poll_update',
+                    records: json.records,
+                    isInitialPoll: false,
+                    isSelf: allFromSelf,
+                    isSameDevice: allFromSameDevice,
+                  },
+                })
+              );
+            }
+            if (!wasInitialized) {
+              window.dispatchEvent(
+                new CustomEvent('tehkota:sync-record', {
+                  detail: {
+                    event: 'poll_update',
+                    records: json.records,
+                    isInitialPoll: true,
+                  },
+                })
+              );
             }
             setSyncStatus('saved');
             setLastSavedTime(`${getJakartaTimeStr()} WIB`);
-            window.dispatchEvent(
-              new CustomEvent('tehkota:sync-record', {
-                detail: {
-                  event: 'poll_update',
-                  records: json.records,
-                  isInitialPoll: !wasInitialized,
-                },
-              })
-            );
           } else {
             setLastSavedTime(`${getJakartaTimeStr()} WIB`);
           }
@@ -367,9 +409,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               return;
             }
             if (data.event === 'record_created' || data.event === 'record_updated') {
+              const isSelf = recordSaveCoordinator.isSameTabEvent({
+                sourceClientId: data.sourceClientId,
+                sourceMutationId: data.sourceMutationId,
+                record: data.record,
+              });
+              const isSameDevice = recordSaveCoordinator.isSameDeviceEvent({
+                sourceDeviceId: data.sourceDeviceId,
+                record: data.record,
+              });
               if (data.record) {
                 saveRecordToLocal(data.record);
-                if (!data.isAutosave && data.record.status !== 'draft') {
+                if ((isSelf || isSameDevice) && data.record.branch && data.record.date && data.record.updatedAt) {
+                  recordSaveCoordinator.setKnownUpdatedAt(
+                    getRecordKey(data.record.branch, data.record.date),
+                    data.record.updatedAt
+                  );
+                }
+                if (!isSelf && !isSameDevice && !data.isAutosave && data.record.status !== 'draft') {
                   const editor = data.editedBy || 'Pengguna lain';
                   const actionText = data.event === 'record_updated' ? 'memperbarui' : 'menginput';
                   setSyncNotice(`${editor} baru saja ${actionText} rekapan Cabang ${data.branch} (${data.date}).`);
@@ -379,7 +436,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               if (data.timestamp) lastSyncTimestampRef.current = data.timestamp;
               setSyncStatus('saved');
               setLastSavedTime(`${getJakartaTimeStr()} WIB`);
-              window.dispatchEvent(new CustomEvent('tehkota:sync-record', { detail: data }));
+              window.dispatchEvent(
+                new CustomEvent('tehkota:sync-record', {
+                  detail: { ...data, isSelf, isSameDevice },
+                })
+              );
             } else if (
               data.event === 'transfer_created' ||
               data.event === 'transfer_confirmed' ||
@@ -400,10 +461,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               setLastSavedTime(`${getJakartaTimeStr()} WIB`);
               window.dispatchEvent(new CustomEvent('tehkota:sync-transfer', { detail: data }));
             } else if (data.event === 'record_deleted' || data.event === 'batch_sync') {
+              const isSelfBatch =
+                data.event === 'batch_sync' &&
+                recordSaveCoordinator.isSameTabEvent({
+                  sourceClientId: data.sourceClientId,
+                  sourceMutationId: data.sourceMutationId,
+                });
+              const isSameDeviceBatch =
+                data.event === 'batch_sync' &&
+                recordSaveCoordinator.isSameDeviceEvent({
+                  sourceDeviceId: data.sourceDeviceId,
+                });
               if (data.event === 'record_deleted') {
                 removeRecordFromLocalCache(data.deletedId, data.branch, data.date);
                 if (data.branch && data.date) {
                   removeLocalDraft(data.branch, data.date);
+                  recordSaveCoordinator.clearKnownUpdatedAt(getRecordKey(data.branch, data.date));
                 }
                 removeFromSyncQueue(data.deletedId, data.branch, data.date);
                 const actor = data.editedBy || 'Pengguna lain';
@@ -416,22 +489,40 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 data.branch === 'Suyudono' ||
                 data.branch === 'All'
               ) {
-                clearBranchCacheAndQueue(data.branch);
-                const actor = data.editedBy || 'Owner';
-                setSyncNotice(
-                  `Data operasional ${data.branch === 'All' ? 'Sompok & Suyudono' : `Cabang ${data.branch}`} di-reset oleh ${actor}.`
-                );
-                setTimeout(() => setSyncNotice(null), 5000);
+                if (!isSelfBatch && !isSameDeviceBatch) {
+                  clearBranchCacheAndQueue(data.branch);
+                  const actor = data.editedBy || 'Owner';
+                  setSyncNotice(
+                    `Data operasional ${data.branch === 'All' ? 'Sompok & Suyudono' : `Cabang ${data.branch}`} di-reset oleh ${actor}.`
+                  );
+                  setTimeout(() => setSyncNotice(null), 5000);
+                }
               }
               if (data.timestamp) lastSyncTimestampRef.current = data.timestamp;
               setSyncStatus('saved');
               setLastSavedTime(`${getJakartaTimeStr()} WIB`);
-              reloadRecordsCacheSilently().then(() => {
-                window.dispatchEvent(new CustomEvent('tehkota:sync-record', { detail: data }));
-                if (data.event === 'batch_sync') {
-                  window.dispatchEvent(new CustomEvent('tehkota:sync-transfer', { detail: data }));
-                }
-              });
+              if (isSelfBatch) {
+                window.dispatchEvent(
+                  new CustomEvent('tehkota:sync-record', {
+                    detail: { ...data, isSelf: true, isSameDevice: true },
+                  })
+                );
+              } else {
+                reloadRecordsCacheSilently().then(() => {
+                  window.dispatchEvent(
+                    new CustomEvent('tehkota:sync-record', {
+                      detail: { ...data, isSelf: isSelfBatch, isSameDevice: isSameDeviceBatch },
+                    })
+                  );
+                  if (data.event === 'batch_sync') {
+                    window.dispatchEvent(
+                      new CustomEvent('tehkota:sync-transfer', {
+                        detail: { ...data, isSelf: isSelfBatch, isSameDevice: isSameDeviceBatch },
+                      })
+                    );
+                  }
+                });
+              }
             }
           } catch {}
         };
@@ -549,6 +640,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('tehkota:session-expired', onSessionExpiredEvent);
       clearInterval(retryQueueTimer);
+      if (busyRetryTimerRef.current) {
+        clearTimeout(busyRetryTimerRef.current);
+        busyRetryTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -710,10 +805,71 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const activeToken = tokenRef.current;
     if (!activeToken || !activeUser || isTriggeringSyncRef.current) return 0;
 
-    const queue = getSyncQueue().filter(
+    const myDeviceId = recordSaveCoordinator.getDeviceId();
+    const myTabId = recordSaveCoordinator.getTabId();
+    const rawQueue = getSyncQueue().filter(
       (q) => activeUser.role === 'admin' || q.record?.branch === activeUser.branch
     );
-    if (queue.length === 0) return 0;
+    if (rawQueue.length === 0) return 0;
+
+    // Deadlock-free coordination: skip records with an active in-flight save and drop obsolete same-device items
+    const queueToSend = [];
+    const obsoleteIds: string[] = [];
+    let skippedBusyCount = 0;
+
+    for (const item of rawQueue) {
+      const rec = item.record;
+      if (!rec?.branch || !rec?.date) continue;
+      const key = getRecordKey(rec.branch, rec.date);
+      if (recordSaveCoordinator.isBusy(key)) {
+        skippedBusyCount += 1;
+        continue;
+      }
+      const knownUpdatedAt = recordSaveCoordinator.getKnownUpdatedAt(key);
+      const itemDeviceId = item.deviceId || rec.deviceId;
+      const queuedMs = new Date(item.queuedAt || 0).getTime();
+      const knownMs = knownUpdatedAt ? new Date(knownUpdatedAt).getTime() : NaN;
+      if (
+        knownUpdatedAt &&
+        itemDeviceId === myDeviceId &&
+        Number.isFinite(queuedMs) &&
+        Number.isFinite(knownMs) &&
+        knownMs > queuedMs
+      ) {
+        obsoleteIds.push(item.id);
+        continue;
+      }
+      // Refresh expectedUpdatedAt only when item came from this device and has no external baseline mismatch
+      const refreshedRecord =
+        knownUpdatedAt && itemDeviceId === myDeviceId
+          ? {
+              ...rec,
+              clientId: rec.clientId || myTabId,
+              deviceId: rec.deviceId || myDeviceId,
+            }
+          : rec;
+      queueToSend.push({
+        ...item,
+        clientId: item.clientId || myTabId,
+        deviceId: item.deviceId || myDeviceId,
+        record: refreshedRecord,
+      });
+    }
+
+    if (obsoleteIds.length > 0) {
+      removeSyncQueueIds(obsoleteIds);
+    }
+
+    if (skippedBusyCount > 0 && !busyRetryTimerRef.current) {
+      busyRetryTimerRef.current = setTimeout(() => {
+        busyRetryTimerRef.current = null;
+        if (navigator.onLine && tokenRef.current && userRef.current && getSyncQueue().length > 0) {
+          triggerSync(false);
+        }
+      }, 1500);
+    }
+
+    if (queueToSend.length === 0) return 0;
 
     if (forceManual) {
       queueAutoPausedRef.current = false;
@@ -722,13 +878,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     isTriggeringSyncRef.current = true;
-    const sentIds = queue.map((q) => q.id);
+    const sentIds = queueToSend.map((q) => q.id);
     try {
       setSyncStatus('saving');
       const res = await apiFetch('/api/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ queue }),
+        body: JSON.stringify({
+          queue: queueToSend,
+          clientId: myTabId,
+          deviceId: myDeviceId,
+        }),
       });
 
       if (res.status === 401) {
@@ -745,8 +905,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         nextQueueRetryAtRef.current = 0;
         queueAutoPausedRef.current = false;
         if (Array.isArray(data.records)) {
+          const conflictKeys = new Set<string>(
+            Array.isArray(data.conflicts)
+              ? data.conflicts.map((c: any) => getRecordKey(c.branch, c.date))
+              : []
+          );
           for (const rec of data.records) {
             saveRecordToLocal(rec);
+            if (rec?.branch && rec?.date && rec?.updatedAt) {
+              const key = getRecordKey(rec.branch, rec.date);
+              if (!conflictKeys.has(key)) {
+                recordSaveCoordinator.setKnownUpdatedAt(key, rec.updatedAt);
+              }
+            }
           }
         }
         const skippedFinal = Number(data.skippedFinalized || 0);
@@ -760,7 +931,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
         setSyncStatus('saved');
         setLastSavedTime(`${getJakartaTimeStr()} WIB`);
-        window.dispatchEvent(new CustomEvent('tehkota:sync-record', { detail: { event: 'batch_sync' } }));
+        window.dispatchEvent(
+          new CustomEvent('tehkota:sync-record', {
+            detail: {
+              event: 'batch_sync',
+              isSelf: true,
+              isSameDevice: true,
+              records: data.records,
+            },
+          })
+        );
         return data.synced || 0;
       } else {
         setSyncStatus('error');

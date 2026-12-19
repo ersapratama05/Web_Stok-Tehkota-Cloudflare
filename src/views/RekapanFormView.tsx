@@ -32,8 +32,19 @@ import {
   getCachedRecords,
   removeRecordFromLocalCache,
   removeFromSyncQueue,
+  removeSyncQueueByMutationId,
+  removeSyncQueueIfNotNewer,
   getSyncQueue,
 } from '../utils/storage';
+import {
+  broadcastTabRecordUpdate,
+  generateClientMutationId,
+  getClientDeviceId,
+  getClientTabId,
+  getRecordKey,
+  recordSaveCoordinator,
+  subscribeTabRecordUpdates,
+} from '../utils/saveCoordinator';
 import { CupModal } from '../components/CupModal';
 import { ProductSoModal } from '../components/ProductSoModal';
 import {
@@ -132,13 +143,33 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
   // Autosave debounce timers & user-edit tracking refs
   const localAutosaveTimerRef = useRef<NodeJS.Timeout | null>(null);
   const autosaveTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const followupAutosaveTimerRef = useRef<NodeJS.Timeout | null>(null);
   const isInitialLoadRef = useRef<boolean>(true);
   const hasUserEditedRef = useRef<boolean>(false);
   const editVersionRef = useRef<number>(0);
+  const activeInFlightVersionRef = useRef<number>(0);
+  const manualSaveInFlightRef = useRef<boolean>(false);
   const hasEditedGulaKemarinRef = useRef<boolean>(false);
   const latestStocksRef = useRef<StockItemRow[]>(stocks);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const activeKeyRef = useRef<string>(getRecordKey(activeBranch, date));
+  const loadedUpdatedAtRef = useRef<string | null>(loadedUpdatedAt);
+  const recordIdRef = useRef<string | null>(recordId);
+  const recordStatusRef = useRef<'draft' | 'saved' | 'final'>(recordStatus);
+  const hasServerRecordRef = useRef<boolean>(hasServerRecord);
+  const isOnlineRef = useRef<boolean>(isOnline);
+  const isLoadingRecordRef = useRef<boolean>(isLoadingRecord);
+  const conflictModalRef = useRef(conflictModal);
+
   latestStocksRef.current = stocks;
+  activeKeyRef.current = getRecordKey(activeBranch, date);
+  loadedUpdatedAtRef.current = loadedUpdatedAt;
+  recordIdRef.current = recordId;
+  recordStatusRef.current = recordStatus;
+  hasServerRecordRef.current = hasServerRecord;
+  isOnlineRef.current = isOnline;
+  isLoadingRecordRef.current = isLoadingRecord;
+  conflictModalRef.current = conflictModal;
 
   const markUserEdited = useCallback(() => {
     hasUserEditedRef.current = true;
@@ -163,6 +194,62 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     gulaCair,
     habisGula,
   });
+
+  // Always-fresh snapshot ref read inside queued async save tasks (never stale closure values)
+  const latestFormStateRef = useRef({
+    branch: activeBranch,
+    date,
+    stocks,
+    expenses,
+    omsetAkhir,
+    qris,
+    totalOmset,
+    totalPengeluaran,
+    gulaAmbil,
+    gulaKemarin,
+    sisaGula,
+    gulaCair,
+    habisGula,
+    catatanGrab,
+    catatanBarang,
+    notes,
+    revisionCreatedBy: revisionInfo?.createdBy,
+    userName: user?.name,
+    userRole: user?.role,
+    userBranch: user?.branch,
+    userId: user?.id,
+    gulaValid: gulaValidation.valid,
+    gulaError: gulaValidation.error,
+    gulaDraftValid: gulaDraftValidation.valid,
+    gulaDraftError: gulaDraftValidation.error,
+  });
+  latestFormStateRef.current = {
+    branch: activeBranch,
+    date,
+    stocks,
+    expenses,
+    omsetAkhir,
+    qris,
+    totalOmset,
+    totalPengeluaran,
+    gulaAmbil,
+    gulaKemarin,
+    sisaGula,
+    gulaCair,
+    habisGula,
+    catatanGrab,
+    catatanBarang,
+    notes,
+    revisionCreatedBy: revisionInfo?.createdBy,
+    userName: user?.name,
+    userRole: user?.role,
+    userBranch: user?.branch,
+    userId: user?.id,
+    gulaValid: gulaValidation.valid,
+    gulaError: gulaValidation.error,
+    gulaDraftValid: gulaDraftValidation.valid,
+    gulaDraftError: gulaDraftValidation.error,
+  };
 
   const fetchPreviousCarryover = useCallback(async (targetBranch: Branch, targetDate: string, signal?: AbortSignal) => {
     let serverResponded = false;
@@ -252,10 +339,15 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
       }
+      if (followupAutosaveTimerRef.current) {
+        clearTimeout(followupAutosaveTimerRef.current);
+        followupAutosaveTimerRef.current = null;
+      }
       isInitialLoadRef.current = true;
       hasUserEditedRef.current = false;
       hasEditedGulaKemarinRef.current = false;
       setIsLoadingRecord(true);
+      isLoadingRecordRef.current = true;
       setSaveMessage(null);
       setConflictModal(null);
       setAutosaveState('idle');
@@ -308,6 +400,12 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
               }
             }
 
+            const targetKey = getRecordKey(targetBranch, targetDate);
+            recordIdRef.current = existing.id;
+            recordStatusRef.current = existing.status;
+            hasServerRecordRef.current = true;
+            loadedUpdatedAtRef.current = existing.updatedAt || null;
+            recordSaveCoordinator.setKnownUpdatedAt(targetKey, existing.updatedAt || null, { force: true });
             setRecordId(existing.id);
             setRecordStatus(existing.status);
             setHasServerRecord(true);
@@ -396,6 +494,10 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
         setPendingPreviousDate(carryover.pendingPrevDate);
 
         // 2. If no record on server, check local draft (ignore empty phantom drafts)
+        const emptyTargetKey = getRecordKey(targetBranch, targetDate);
+        hasServerRecordRef.current = false;
+        loadedUpdatedAtRef.current = null;
+        recordSaveCoordinator.clearKnownUpdatedAt(emptyTargetKey);
         setHasServerRecord(false);
         setLoadedUpdatedAt(null);
         const localDraft = getLocalDraft(targetBranch, targetDate);
@@ -573,11 +675,32 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     };
   }, [activeBranch, date, loadDataForBranchAndDate]);
 
-  // Listen for real-time synchronization events from other devices (including deletions, resets, poll updates & prior-date changes)
+  // Listen for real-time synchronization events from other devices (and ignore own-tab echoes)
   useEffect(() => {
+    const isIncomingNewer = (incomingUpdatedAt?: string | null): boolean => {
+      if (!incomingUpdatedAt) return false;
+      const currentKnown =
+        recordSaveCoordinator.getKnownUpdatedAt(activeKeyRef.current) || loadedUpdatedAtRef.current;
+      if (!currentKnown) return true;
+      const incomingMs = new Date(incomingUpdatedAt).getTime();
+      const currentMs = new Date(currentKnown).getTime();
+      if (Number.isNaN(incomingMs) || Number.isNaN(currentMs)) {
+        return incomingUpdatedAt !== currentKnown;
+      }
+      return incomingMs > currentMs;
+    };
+
     const handleSync = async (e: any) => {
       const detail = e.detail;
       if (!detail || detail.source === 'rekapan_reset' || detail.isInitialPoll) return;
+
+      // Never treat our own tab's SSE/poll/sync echo as an external update or conflict
+      if (detail.isSelf || recordSaveCoordinator.isSameTabEvent(detail)) {
+        return;
+      }
+
+      const activeKey = activeKeyRef.current;
+      const isSameDevice = Boolean(detail.isSameDevice || recordSaveCoordinator.isSameDeviceEvent(detail));
 
       if (detail.event === 'record_deleted') {
         const matchesSingle =
@@ -599,8 +722,13 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
             clearTimeout(autosaveTimerRef.current);
             autosaveTimerRef.current = null;
           }
+          if (followupAutosaveTimerRef.current) {
+            clearTimeout(followupAutosaveTimerRef.current);
+            followupAutosaveTimerRef.current = null;
+          }
           isInitialLoadRef.current = true;
           hasUserEditedRef.current = false;
+          recordSaveCoordinator.clearKnownUpdatedAt(activeKey);
           removeLocalDraft(activeBranch, date);
           removeRecordFromLocalCache(detail.deletedId, activeBranch, date);
           removeFromSyncQueue(detail.deletedId, activeBranch, date);
@@ -630,7 +758,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
 
       if (detail.event === 'batch_sync') {
         if (!detail.branch || detail.branch === 'All' || detail.branch === activeBranch) {
-          if (!hasUserEditedRef.current) {
+          if (!hasUserEditedRef.current && !recordSaveCoordinator.isBusy(activeKey)) {
             if (localAutosaveTimerRef.current) {
               clearTimeout(localAutosaveTimerRef.current);
               localAutosaveTimerRef.current = null;
@@ -656,18 +784,25 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
         if (branchRecords.length === 0) return;
 
         const sameDateRec = branchRecords.find((r: RekapRecord) => r.date === date);
-        if (
-          sameDateRec &&
-          (!hasServerRecord || (sameDateRec.updatedAt && sameDateRec.updatedAt !== loadedUpdatedAt))
-        ) {
-          if (!hasUserEditedRef.current) {
-            await loadDataForBranchAndDate(activeBranch, date);
-          } else {
-            await reconcileCarryoverInPlace(
-              activeBranch,
-              date,
-              detail.isInitialPoll ? undefined : sameDateRec.lastEditedBy || sameDateRec.createdBy
-            );
+        if (sameDateRec) {
+          if (recordSaveCoordinator.isSameTabEvent({ record: sameDateRec })) {
+            return;
+          }
+          const sameRecDevice = recordSaveCoordinator.isSameDeviceEvent({ record: sameDateRec });
+          if (isIncomingNewer(sameDateRec.updatedAt)) {
+            if (!hasUserEditedRef.current && !recordSaveCoordinator.isBusy(activeKey)) {
+              await loadDataForBranchAndDate(activeBranch, date);
+            } else if (sameRecDevice) {
+              // Same browser session (another tab): keep updatedAt aligned without flagging external conflict
+              loadedUpdatedAtRef.current = sameDateRec.updatedAt || loadedUpdatedAtRef.current;
+              setLoadedUpdatedAt(sameDateRec.updatedAt || loadedUpdatedAtRef.current);
+            } else {
+              await reconcileCarryoverInPlace(
+                activeBranch,
+                date,
+                detail.isInitialPoll ? undefined : sameDateRec.lastEditedBy || sameDateRec.createdBy
+              );
+            }
           }
           return;
         }
@@ -684,14 +819,31 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
 
       if (detail.branch === activeBranch && detail.date === date) {
         if (detail.event === 'record_updated' || detail.event === 'record_created') {
-          const editor = detail.editedBy || 'Pengguna lain';
-          if (!hasUserEditedRef.current) {
+          if (!isIncomingNewer(detail.record?.updatedAt || detail.timestamp)) {
+            return;
+          }
+          if (!hasUserEditedRef.current && !recordSaveCoordinator.isBusy(activeKey)) {
             await loadDataForBranchAndDate(activeBranch, date);
+            if (!isSameDevice) {
+              const editor = detail.editedBy || 'Pengguna lain';
+              setSaveMessage({
+                text: `Data rekapan Cabang ${activeBranch} tanggal ${formatDateIndo(date)} baru saja diperbarui oleh ${editor} dari perangkat lain.`,
+                type: 'info',
+              });
+            }
+          } else if (isSameDevice) {
+            const incomingTs = detail.record?.updatedAt || detail.timestamp;
+            if (incomingTs) {
+              loadedUpdatedAtRef.current = incomingTs;
+              setLoadedUpdatedAt(incomingTs);
+              recordSaveCoordinator.setKnownUpdatedAt(activeKey, incomingTs);
+            }
             setSaveMessage({
-              text: `Data rekapan Cabang ${activeBranch} tanggal ${formatDateIndo(date)} baru saja diperbarui oleh ${editor} dari perangkat lain.`,
+              text: `Tab lain pada perangkat ini baru menyimpan pembaruan rekapan tanggal ${formatDateIndo(date)}.`,
               type: 'info',
             });
           } else {
+            const editor = detail.editedBy || 'Pengguna lain';
             await reconcileCarryoverInPlace(activeBranch, date, editor);
           }
         }
@@ -721,17 +873,57 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
       await reconcileCarryoverInPlace(activeBranch, date, 'mutasi transfer antar cabang');
     };
 
+    // Instant cross-tab sync within the same browser session via BroadcastChannel
+    const unsubscribeTabs = subscribeTabRecordUpdates((msg) => {
+      if (msg.deviceId !== getClientDeviceId()) return;
+      if (msg.branch !== activeBranch || (msg.date && msg.date !== date)) return;
+      const activeKey = activeKeyRef.current;
+
+      if (msg.type === 'record_deleted') {
+        if (recordSaveCoordinator.isBusy(activeKey)) return;
+        recordSaveCoordinator.clearKnownUpdatedAt(activeKey);
+        loadDataForBranchAndDate(activeBranch, date);
+        return;
+      }
+
+      if (msg.type === 'record_saved' && msg.record) {
+        const incomingTs = msg.record.updatedAt;
+        if (incomingTs) {
+          recordSaveCoordinator.setKnownUpdatedAt(activeKey, incomingTs);
+        }
+        if (!hasUserEditedRef.current && !recordSaveCoordinator.isBusy(activeKey)) {
+          loadDataForBranchAndDate(activeBranch, date);
+        } else if (incomingTs && isIncomingNewer(incomingTs)) {
+          loadedUpdatedAtRef.current = incomingTs;
+          setLoadedUpdatedAt(incomingTs);
+          setHasServerRecord(true);
+          hasServerRecordRef.current = true;
+          if (msg.record.id) {
+            recordIdRef.current = msg.record.id;
+            setRecordId(msg.record.id);
+          }
+          if (msg.record.status && msg.record.status !== 'draft') {
+            recordStatusRef.current = msg.record.status;
+            setRecordStatus(msg.record.status);
+          }
+          setSaveMessage({
+            text: `Tab lain pada perangkat ini baru menyimpan pembaruan rekapan tanggal ${formatDateIndo(date)}.`,
+            type: 'info',
+          });
+        }
+      }
+    });
+
     window.addEventListener('tehkota:sync-record', handleSync);
     window.addEventListener('tehkota:sync-transfer', handleSyncTransfer);
     return () => {
+      unsubscribeTabs();
       window.removeEventListener('tehkota:sync-record', handleSync);
       window.removeEventListener('tehkota:sync-transfer', handleSyncTransfer);
     };
   }, [
     activeBranch,
     date,
-    hasServerRecord,
-    loadedUpdatedAt,
     loadDataForBranchAndDate,
     reconcileCarryoverInPlace,
   ]);
@@ -868,7 +1060,13 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
       }
+      if (followupAutosaveTimerRef.current) {
+        clearTimeout(followupAutosaveTimerRef.current);
+        followupAutosaveTimerRef.current = null;
+      }
       isInitialLoadRef.current = true;
+      const resetKey = getRecordKey(activeBranch, date);
+      recordSaveCoordinator.clearKnownUpdatedAt(resetKey);
       removeLocalDraft(activeBranch, date);
       removeRecordFromLocalCache(targetId, activeBranch, date);
       removeFromSyncQueue(targetId, activeBranch, date);
@@ -901,15 +1099,27 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
       setCatatanGrab('');
       setCatatanBarang('');
       setNotes('');
+      recordIdRef.current = null;
+      hasServerRecordRef.current = false;
+      loadedUpdatedAtRef.current = null;
+      recordStatusRef.current = 'draft';
       setRecordId(null);
       setHasServerRecord(false);
       setLoadedUpdatedAt(null);
       setRecordStatus('draft');
       setRevisionInfo(null);
 
+      broadcastTabRecordUpdate({
+        type: 'record_deleted',
+        branch: activeBranch,
+        date,
+        deletedId: targetId,
+        userId: user?.id,
+      });
+
       window.dispatchEvent(
         new CustomEvent('tehkota:sync-record', {
-          detail: { event: 'record_deleted', deletedId: targetId, branch: activeBranch, date, source: 'rekapan_reset' },
+          detail: { event: 'record_deleted', deletedId: targetId, branch: activeBranch, date, source: 'rekapan_reset', isSelf: true, isSameDevice: true },
         })
       );
 
@@ -928,7 +1138,325 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     }
   };
 
-  // Save Record (Save as Draft or Save Final with Gula validation & conflict guard)
+  // Helper to build a fresh save payload from current refs (never stale closures)
+  const buildCurrentPayload = useCallback(
+    (statusToSave: 'draft' | 'saved', isAutosave: boolean, forceOverwrite: boolean, clientMutationId: string) => {
+      const snap = latestFormStateRef.current;
+      const targetKey = getRecordKey(snap.branch, snap.date);
+      const now = new Date();
+      const timeStr = getJakartaTimeStr(now);
+      const editorName =
+        snap.userName || (snap.userRole === 'admin' ? 'Owner Teh Kota' : `Kasir ${snap.branch}`);
+      const latestExpectedUpdatedAt =
+        recordSaveCoordinator.getKnownUpdatedAt(targetKey) || loadedUpdatedAtRef.current || undefined;
+      const payload: any = {
+        id: recordIdRef.current || `rek_${snap.branch.toLowerCase()}_${snap.date.replace(/-/g, '')}`,
+        branch: snap.branch,
+        date: snap.date,
+        timeStr,
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+        createdBy: snap.revisionCreatedBy || editorName,
+        editorRole: snap.userRole,
+        editorBranch: snap.userBranch,
+        status: statusToSave,
+        stocks: snap.stocks,
+        expenses: snap.expenses,
+        totalOmset: snap.totalOmset,
+        totalPengeluaran: snap.totalPengeluaran,
+        qris: snap.qris,
+        omsetAkhir: snap.omsetAkhir,
+        gulaDetail: {
+          gulaAmbil: snap.gulaAmbil,
+          gulaKemarin: snap.gulaKemarin,
+          sisaGula: snap.sisaGula,
+          gulaCair: snap.gulaCair,
+          habisGula: snap.habisGula,
+        },
+        catatanGrab: snap.catatanGrab,
+        catatanBarang: snap.catatanBarang,
+        notes: snap.notes,
+        mode: hasServerRecordRef.current ? 'update' : 'create',
+        expectedUpdatedAt: latestExpectedUpdatedAt,
+        forceOverwrite,
+        isAutosave,
+        clientId: getClientTabId(),
+        deviceId: getClientDeviceId(),
+        clientMutationId,
+      };
+      return { payload, snap, targetKey, timeStr, nowIso: now.toISOString() };
+    },
+    []
+  );
+
+  const scheduleFollowupAutosaveRef = useRef<() => void>(() => {});
+
+  // Unified serialized save task for both manual save and server autosave (strictly queued per branch+date)
+  const executeSerializedSave = useCallback(
+    async ({
+      statusToSave,
+      isAutosave,
+      forceOverwrite = false,
+      targetKey,
+    }: {
+      statusToSave: 'draft' | 'saved';
+      isAutosave: boolean;
+      forceOverwrite?: boolean;
+      targetKey: string;
+    }) => {
+      return recordSaveCoordinator.runExclusive(targetKey, async () => {
+        // Guard against stale queued autosave after switching record, finalizing, or already saving latest edits
+        if (isAutosave) {
+          if (activeKeyRef.current !== targetKey) return;
+          if (isLoadingRecordRef.current || isInitialLoadRef.current || conflictModalRef.current) return;
+          if (recordStatusRef.current !== 'draft') return;
+          if (!hasUserEditedRef.current) return;
+        }
+
+        const mutationId = generateClientMutationId();
+        recordSaveCoordinator.markOwnMutation(mutationId);
+        const { payload, snap, timeStr, nowIso } = buildCurrentPayload(
+          statusToSave,
+          isAutosave,
+          forceOverwrite,
+          mutationId
+        );
+        const hadServerRecordBeforeSave = hasServerRecordRef.current;
+
+        if (isAutosave && !hasMeaningfulDraftContent(payload)) {
+          removeLocalDraft(snap.branch, snap.date);
+          setAutosaveState('idle');
+          return;
+        }
+
+        const validationValid = statusToSave === 'draft' ? snap.gulaDraftValid : snap.gulaValid;
+        const validationError = statusToSave === 'draft' ? snap.gulaDraftError : snap.gulaError;
+        if (!validationValid) {
+          if (isAutosave) {
+            setAutosaveState('error');
+            setAutosaveError(validationError || 'Input gula tidak valid');
+          } else {
+            setSaveMessage({
+              text: validationError || 'Angka perhitungan gula tidak valid.',
+              type: 'error',
+            });
+            setSectionFilter('gula');
+          }
+          return;
+        }
+
+        const versionAtSave = editVersionRef.current;
+        activeInFlightVersionRef.current = versionAtSave;
+
+        saveLocalDraft(snap.branch, snap.date, payload);
+
+        if (!isOnlineRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          saveRecordToLocal(payload);
+          addToSyncQueue(payload);
+          setSyncStatus('offline');
+          setAutosaveState('offline');
+          setAutosaveError(null);
+          setLastSavedTime(`${timeStr} WIB`);
+          if (!isAutosave) {
+            setSaveMessage({
+              text: 'Tersimpan di antrean offline sementara perangkat. Akan dikirim ke database pusat saat Online kembali.',
+              type: 'info',
+            });
+          }
+          return;
+        }
+
+        if (statusToSave === 'draft') {
+          setAutosaveState('saving');
+          setAutosaveError(null);
+        }
+        setSyncStatus('saving');
+
+        try {
+          const res = await apiFetch('/api/records', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const contentType = res.headers.get('content-type') || '';
+
+          if (res.status === 409 && contentType.includes('application/json')) {
+            const conflictData = await res.json();
+            if (isAutosave && conflictData.conflictType === 'already_finalized') {
+              await loadDataForBranchAndDate(snap.branch, snap.date);
+              setSaveMessage({
+                text: 'Rekapan tanggal ini sudah berstatus FINAL di server.',
+                type: 'info',
+              });
+              return;
+            }
+            setSyncStatus('error');
+            if (statusToSave === 'draft') {
+              setAutosaveState('error');
+              setAutosaveError('Konflik edit dari perangkat lain');
+            }
+            setConflictModal({
+              conflictType: conflictData.conflictType || 'concurrent_edit',
+              message: conflictData.error,
+              serverRecord: conflictData.serverRecord,
+              pendingStatus: statusToSave,
+            });
+            return;
+          }
+
+          if (res.ok && contentType.includes('application/json')) {
+            const resData = await res.json();
+            const savedRecord: RekapRecord = resData.record;
+            // Synchronously update authoritative server timestamp BEFORE releasing the mutex
+            if (savedRecord?.updatedAt) {
+              recordSaveCoordinator.setKnownUpdatedAt(targetKey, savedRecord.updatedAt);
+            }
+
+            if (activeKeyRef.current === targetKey) {
+              recordIdRef.current = savedRecord.id;
+              hasServerRecordRef.current = true;
+              loadedUpdatedAtRef.current = savedRecord.updatedAt || null;
+              recordStatusRef.current = savedRecord.status || statusToSave;
+              setRecordId(savedRecord.id);
+              setRecordStatus(savedRecord.status || statusToSave);
+              setHasServerRecord(true);
+              setLoadedUpdatedAt(savedRecord.updatedAt || null);
+              setConflictModal(null);
+              setRevisionInfo({
+                revisionCount: savedRecord.revisionCount,
+                lastEditedBy: savedRecord.lastEditedBy,
+                lastEditedAt: savedRecord.lastEditedAt,
+                createdBy: savedRecord.createdBy,
+              });
+            }
+
+            removeSyncQueueByMutationId(mutationId);
+            removeSyncQueueIfNotNewer(snap.branch, snap.date, nowIso);
+            saveRecordToLocal(savedRecord);
+
+            if (statusToSave !== 'draft') {
+              removeLocalDraft(snap.branch, snap.date);
+              setClosedBySystemInfo(null);
+            } else {
+              saveLocalDraft(snap.branch, snap.date, savedRecord);
+              const savedWib = `${getJakartaTimeStr().slice(0, 5)} WIB`;
+              setAutosaveState('saved');
+              setAutosaveTime(savedWib);
+            }
+
+            setSyncStatus('saved');
+            setLastSavedTime(`${getJakartaTimeStr()} WIB`);
+
+            broadcastTabRecordUpdate({
+              type: 'record_saved',
+              branch: snap.branch,
+              date: snap.date,
+              record: savedRecord,
+              mutationId,
+              userId: snap.userId,
+            });
+
+            if (editVersionRef.current === versionAtSave) {
+              hasUserEditedRef.current = false;
+            } else if (
+              activeKeyRef.current === targetKey &&
+              recordStatusRef.current === 'draft' &&
+              isOnlineRef.current
+            ) {
+              // User kept typing while this save was in-flight: immediately queue a follow-up autosave using the brand-new updatedAt
+              scheduleFollowupAutosaveRef.current();
+            }
+
+            if (!isAutosave) {
+              setSaveMessage({
+                text:
+                  statusToSave === 'draft'
+                    ? 'Draf berhasil disimpan ke database pusat!'
+                    : hadServerRecordBeforeSave
+                    ? 'Perubahan rekapan berhasil disimpan ke database pusat!'
+                    : 'Rekapan berhasil disimpan ke database pusat!',
+                type: 'success',
+              });
+              if (statusToSave === 'saved' && onSavedSuccess) {
+                setTimeout(onSavedSuccess, 800);
+              }
+            }
+          } else {
+            const errorData = await res.json().catch(() => null);
+            if (res.status === 401 || isAutosave) {
+              saveRecordToLocal(payload);
+              addToSyncQueue(payload);
+            }
+            if (res.status === 401) {
+              setSyncStatus('offline');
+              if (statusToSave === 'draft') {
+                setAutosaveState('offline');
+                setAutosaveError(isAutosave ? 'Sesi kedaluwarsa, draf aman di antrean lokal' : null);
+              }
+              if (!isAutosave) {
+                setSaveMessage({
+                  text: 'Sesi login kedaluwarsa. Data disimpan aman di antrean lokal dan akan otomatis dikirim setelah login ulang.',
+                  type: 'info',
+                });
+              }
+              return;
+            }
+            setSyncStatus('error');
+            if (statusToSave === 'draft') {
+              setAutosaveState('error');
+              setAutosaveError(errorData?.error || 'Gagal menyimpan draf otomatis');
+            }
+            if (!isAutosave) {
+              setSaveMessage({
+                text: errorData?.error || 'Gagal tersimpan: Server menolak penyimpanan.',
+                type: 'error',
+              });
+            }
+          }
+        } catch {
+          saveRecordToLocal(payload);
+          addToSyncQueue(payload);
+          const offlineMode = typeof navigator !== 'undefined' && !navigator.onLine;
+          setSyncStatus(offlineMode ? 'offline' : 'error');
+          setAutosaveState(offlineMode ? 'offline' : 'error');
+          setAutosaveError(offlineMode ? null : 'Koneksi terputus saat menyimpan');
+          setLastSavedTime(`${timeStr} WIB`);
+          if (!isAutosave) {
+            setSaveMessage({
+              text: 'Koneksi ke server terganggu. Rekapan masuk antrean sinkronisasi lokal sementara.',
+              type: 'info',
+            });
+          }
+        }
+      });
+    },
+    [buildCurrentPayload, loadDataForBranchAndDate, onSavedSuccess, setLastSavedTime, setSyncStatus]
+  );
+
+  scheduleFollowupAutosaveRef.current = () => {
+    if (followupAutosaveTimerRef.current) {
+      clearTimeout(followupAutosaveTimerRef.current);
+    }
+    const targetKey = activeKeyRef.current;
+    followupAutosaveTimerRef.current = setTimeout(() => {
+      followupAutosaveTimerRef.current = null;
+      if (
+        activeKeyRef.current === targetKey &&
+        hasUserEditedRef.current &&
+        recordStatusRef.current === 'draft' &&
+        !conflictModalRef.current
+      ) {
+        executeSerializedSave({
+          statusToSave: 'draft',
+          isAutosave: true,
+          forceOverwrite: false,
+          targetKey,
+        });
+      }
+    }, 800);
+  };
+
+  // Save Record (Save as Draft or Save Final — strictly queued behind any in-flight autosave & guarded against double-click)
   const handleSaveRecord = async (statusToSave: 'draft' | 'saved' = 'saved', forceOverwrite = false) => {
     if (localAutosaveTimerRef.current) {
       clearTimeout(localAutosaveTimerRef.current);
@@ -937,6 +1465,14 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     if (autosaveTimerRef.current) {
       clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = null;
+    }
+    if (followupAutosaveTimerRef.current) {
+      clearTimeout(followupAutosaveTimerRef.current);
+      followupAutosaveTimerRef.current = null;
+    }
+
+    if (manualSaveInFlightRef.current && !forceOverwrite) {
+      return;
     }
 
     const activeValidation = statusToSave === 'draft' ? gulaDraftValidation : gulaValidation;
@@ -949,177 +1485,25 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
       return;
     }
 
+    const targetKey = activeKeyRef.current;
+    manualSaveInFlightRef.current = true;
     setIsSaving(true);
-    setSyncStatus('saving');
-    if (statusToSave === 'draft') {
-      setAutosaveState('saving');
-      setAutosaveError(null);
-    }
-    const now = new Date();
-    const timeStr = getJakartaTimeStr(now);
-    const editorName = user?.name || (user?.role === 'admin' ? 'Owner Teh Kota' : `Kasir ${activeBranch}`);
-    const versionAtSave = editVersionRef.current;
-
-    const payload: any = {
-      id: recordId || `rek_${activeBranch.toLowerCase()}_${date.replace(/-/g, '')}`,
-      branch: activeBranch,
-      date,
-      timeStr,
-      createdAt: now.toISOString(),
-      updatedAt: now.toISOString(),
-      createdBy: revisionInfo?.createdBy || editorName,
-      editorRole: user?.role,
-      editorBranch: user?.branch,
-      status: statusToSave,
-      stocks,
-      expenses,
-      totalOmset,
-      totalPengeluaran,
-      qris,
-      omsetAkhir,
-      gulaDetail: {
-        gulaAmbil,
-        gulaKemarin,
-        sisaGula,
-        gulaCair,
-        habisGula,
-      },
-      catatanGrab,
-      catatanBarang,
-      notes,
-      mode: hasServerRecord ? 'update' : 'create',
-      expectedUpdatedAt: loadedUpdatedAt || undefined,
-      forceOverwrite,
-    };
-
-    saveLocalDraft(activeBranch, date, payload);
-
-    if (!isOnline) {
-      saveRecordToLocal(payload);
-      addToSyncQueue(payload);
-      setSyncStatus('offline');
-      setAutosaveState('offline');
-      setLastSavedTime(`${timeStr} WIB`);
-      setIsSaving(false);
-      setSaveMessage({
-        text: 'Tersimpan di antrean offline sementara perangkat. Akan dikirim ke database pusat saat Online kembali.',
-        type: 'info',
-      });
-      return;
-    }
-
     try {
-      const res = await apiFetch('/api/records', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      const contentType = res.headers.get('content-type') || '';
-      if (res.status === 409 && contentType.includes('application/json')) {
-        const conflictData = await res.json();
-        setSyncStatus('error');
-        if (statusToSave === 'draft') setAutosaveState('error');
-        setConflictModal({
-          conflictType: conflictData.conflictType || 'concurrent_edit',
-          message: conflictData.error,
-          serverRecord: conflictData.serverRecord,
-          pendingStatus: statusToSave,
-        });
-        setIsSaving(false);
-        return;
-      }
-
-      if (res.ok && contentType.includes('application/json')) {
-        const resData = await res.json();
-        setRecordId(resData.record.id);
-        setRecordStatus(resData.record.status || statusToSave);
-        setHasServerRecord(true);
-        setLoadedUpdatedAt(resData.record.updatedAt || null);
-        setConflictModal(null);
-        setSyncStatus('saved');
-        setLastSavedTime(`${timeStr} WIB`);
-        setRevisionInfo({
-          revisionCount: resData.record.revisionCount,
-          lastEditedBy: resData.record.lastEditedBy,
-          lastEditedAt: resData.record.lastEditedAt,
-          createdBy: resData.record.createdBy,
-        });
-
-        removeFromSyncQueue(resData.record.id, activeBranch, date);
-        if (statusToSave !== 'draft') {
-          removeLocalDraft(activeBranch, date);
-          setClosedBySystemInfo(null);
-        } else {
-          setAutosaveState('saved');
-          setAutosaveTime(`${timeStr.slice(0, 5)} WIB`);
-        }
-        if (editVersionRef.current === versionAtSave) {
-          hasUserEditedRef.current = false;
-        }
-        saveRecordToLocal(resData.record);
-
-        setSaveMessage({
-          text:
-            statusToSave === 'draft'
-              ? 'Draf berhasil disimpan ke database pusat!'
-              : hasServerRecord
-              ? 'Perubahan rekapan berhasil disimpan ke database pusat!'
-              : 'Rekapan berhasil disimpan ke database pusat!',
-          type: 'success',
-        });
-      } else {
-        const errorData = await res.json().catch(() => null);
-        if (res.status === 401) {
-          saveRecordToLocal(payload);
-          addToSyncQueue(payload);
-          setSyncStatus('offline');
-          if (statusToSave === 'draft') {
-            setAutosaveState('offline');
-            setAutosaveError(null);
-          }
-          setSaveMessage({
-            text: 'Sesi login kedaluwarsa. Data disimpan aman di antrean lokal dan akan otomatis dikirim setelah login ulang.',
-            type: 'info',
-          });
-          setIsSaving(false);
-          return;
-        }
-        setSyncStatus('error');
-        if (statusToSave === 'draft') {
-          setAutosaveState('error');
-          setAutosaveError(errorData?.error || 'Server menolak penyimpanan.');
-        }
-        setSaveMessage({
-          text: errorData?.error || 'Gagal tersimpan: Server menolak penyimpanan.',
-          type: 'error',
-        });
-        setIsSaving(false);
-        return;
-      }
-
-      if (statusToSave === 'saved' && onSavedSuccess) {
-        setTimeout(onSavedSuccess, 800);
-      }
-    } catch (err: any) {
-      console.warn('API sync warning, queued for offline retry:', err);
-      saveRecordToLocal(payload);
-      addToSyncQueue(payload);
-      setSyncStatus('offline');
-      setAutosaveState(navigator.onLine ? 'error' : 'offline');
-      setLastSavedTime(`${timeStr} WIB`);
-      setSaveMessage({
-        text: 'Koneksi ke server terganggu. Rekapan masuk antrean sinkronisasi lokal sementara.',
-        type: 'info',
+      await executeSerializedSave({
+        statusToSave,
+        isAutosave: false,
+        forceOverwrite,
+        targetKey,
       });
     } finally {
+      manualSaveInFlightRef.current = false;
       setIsSaving(false);
     }
   };
 
   // Fast Local Draft Save (500ms debounce) so browser refreshes/offline switches never lose edits
   useEffect(() => {
-    if (isLoadingRecord || isInitialLoadRef.current || isSaving || !hasUserEditedRef.current || conflictModal) {
+    if (isLoadingRecord || isInitialLoadRef.current || !hasUserEditedRef.current || conflictModal) {
       return;
     }
     if (recordStatus !== 'draft') {
@@ -1131,53 +1515,59 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     }
 
     localAutosaveTimerRef.current = setTimeout(() => {
+      const snap = latestFormStateRef.current;
+      const targetKey = getRecordKey(snap.branch, snap.date);
       const now = new Date();
       const timeStr = getJakartaTimeStr(now);
-      const editorName = user?.name || (user?.role === 'admin' ? 'Owner Teh Kota' : `Kasir ${activeBranch}`);
+      const editorName =
+        snap.userName || (snap.userRole === 'admin' ? 'Owner Teh Kota' : `Kasir ${snap.branch}`);
       const draftPayload: any = {
-        id: recordId || `rek_${activeBranch.toLowerCase()}_${date.replace(/-/g, '')}`,
-        branch: activeBranch,
-        date,
+        id: recordIdRef.current || `rek_${snap.branch.toLowerCase()}_${snap.date.replace(/-/g, '')}`,
+        branch: snap.branch,
+        date: snap.date,
         timeStr,
         createdAt: now.toISOString(),
         updatedAt: now.toISOString(),
-        createdBy: revisionInfo?.createdBy || editorName,
+        createdBy: snap.revisionCreatedBy || editorName,
         status: 'draft',
-        stocks,
-        expenses,
-        totalOmset,
-        totalPengeluaran,
-        qris,
-        omsetAkhir,
+        stocks: snap.stocks,
+        expenses: snap.expenses,
+        totalOmset: snap.totalOmset,
+        totalPengeluaran: snap.totalPengeluaran,
+        qris: snap.qris,
+        omsetAkhir: snap.omsetAkhir,
         gulaDetail: {
-          gulaAmbil,
-          gulaKemarin,
-          sisaGula,
-          gulaCair,
-          habisGula,
+          gulaAmbil: snap.gulaAmbil,
+          gulaKemarin: snap.gulaKemarin,
+          sisaGula: snap.sisaGula,
+          gulaCair: snap.gulaCair,
+          habisGula: snap.habisGula,
         },
-        catatanGrab,
-        catatanBarang,
-        notes,
+        catatanGrab: snap.catatanGrab,
+        catatanBarang: snap.catatanBarang,
+        notes: snap.notes,
         isAutosave: true,
-        expectedUpdatedAt: loadedUpdatedAt || undefined,
+        clientId: getClientTabId(),
+        deviceId: getClientDeviceId(),
+        expectedUpdatedAt:
+          recordSaveCoordinator.getKnownUpdatedAt(targetKey) || loadedUpdatedAtRef.current || undefined,
       };
 
       if (!hasMeaningfulDraftContent(draftPayload)) {
-        removeLocalDraft(activeBranch, date);
+        removeLocalDraft(snap.branch, snap.date);
         setAutosaveState('idle');
         return;
       }
 
-      saveLocalDraft(activeBranch, date, draftPayload);
+      saveLocalDraft(snap.branch, snap.date, draftPayload);
 
-      if (!gulaDraftValidation.valid) {
+      if (!snap.gulaDraftValid) {
         setAutosaveState('error');
-        setAutosaveError(gulaDraftValidation.error || 'Input gula tidak valid');
+        setAutosaveError(snap.gulaDraftError || 'Input gula tidak valid');
         return;
       }
 
-      if (!isOnline || !navigator.onLine) {
+      if (!isOnlineRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
         saveRecordToLocal(draftPayload);
         addToSyncQueue(draftPayload);
         setSyncStatus('offline');
@@ -1205,23 +1595,17 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     gulaCair,
     habisGula,
     isLoadingRecord,
-    isSaving,
     conflictModal,
     recordStatus,
     isOnline,
-    recordId,
-    loadedUpdatedAt,
     totalOmset,
     totalPengeluaran,
     gulaDraftValidation.valid,
     gulaDraftValidation.error,
-    revisionInfo?.createdBy,
-    user?.name,
-    user?.role,
     setSyncStatus,
   ]);
 
-  // Server-backed Draft Autosave (Debounced 5.5s to minimize Cloudflare/Supabase writes while keeping local drafts instant)
+  // Server-backed Draft Autosave (Debounced 5.5s, strictly serialized with manual saves via recordSaveCoordinator)
   useEffect(() => {
     if (isLoadingRecord || isInitialLoadRef.current || isSaving || !hasUserEditedRef.current || conflictModal) {
       return;
@@ -1234,135 +1618,21 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
       clearTimeout(autosaveTimerRef.current);
     }
 
-    const versionAtSchedule = editVersionRef.current;
+    const targetKey = activeKeyRef.current;
 
-    autosaveTimerRef.current = setTimeout(async () => {
-      const now = new Date();
-      const timeStr = getJakartaTimeStr(now);
-      const editorName = user?.name || (user?.role === 'admin' ? 'Owner Teh Kota' : `Kasir ${activeBranch}`);
-      const draftPayload: any = {
-        id: recordId || `rek_${activeBranch.toLowerCase()}_${date.replace(/-/g, '')}`,
-        branch: activeBranch,
-        date,
-        timeStr,
-        createdAt: now.toISOString(),
-        updatedAt: now.toISOString(),
-        createdBy: revisionInfo?.createdBy || editorName,
-        status: 'draft',
-        stocks,
-        expenses,
-        totalOmset,
-        totalPengeluaran,
-        qris,
-        omsetAkhir,
-        gulaDetail: {
-          gulaAmbil,
-          gulaKemarin,
-          sisaGula,
-          gulaCair,
-          habisGula,
-        },
-        catatanGrab,
-        catatanBarang,
-        notes,
+    autosaveTimerRef.current = setTimeout(() => {
+      autosaveTimerRef.current = null;
+      if (recordSaveCoordinator.isBusy(targetKey)) {
+        // Another save for this record is currently in-flight; schedule follow-up instead of overlapping
+        scheduleFollowupAutosaveRef.current();
+        return;
+      }
+      executeSerializedSave({
+        statusToSave: 'draft',
         isAutosave: true,
-        expectedUpdatedAt: loadedUpdatedAt || undefined,
-      };
-
-      if (!hasMeaningfulDraftContent(draftPayload)) {
-        removeLocalDraft(activeBranch, date);
-        setAutosaveState('idle');
-        return;
-      }
-
-      saveLocalDraft(activeBranch, date, draftPayload);
-
-      if (!gulaDraftValidation.valid) {
-        setAutosaveState('error');
-        setAutosaveError(gulaDraftValidation.error || 'Input gula tidak valid');
-        return;
-      }
-
-      if (!isOnline || !navigator.onLine) {
-        saveRecordToLocal(draftPayload);
-        addToSyncQueue(draftPayload);
-        setSyncStatus('offline');
-        setAutosaveState('offline');
-        setAutosaveError(null);
-        return;
-      }
-
-      setAutosaveState('saving');
-      setAutosaveError(null);
-      setSyncStatus('saving');
-
-      try {
-        const res = await apiFetch('/api/records', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(draftPayload),
-        });
-        const contentType = res.headers.get('content-type') || '';
-
-        if (res.status === 409 && contentType.includes('application/json')) {
-          const conflictData = await res.json();
-          if (conflictData.conflictType === 'already_finalized') {
-            await loadDataForBranchAndDate(activeBranch, date);
-            setSaveMessage({
-              text: 'Rekapan tanggal ini sudah berstatus FINAL di server.',
-              type: 'info',
-            });
-            return;
-          }
-          setSyncStatus('error');
-          setAutosaveState('error');
-          setAutosaveError('Konflik edit dari perangkat lain');
-          setConflictModal({
-            conflictType: conflictData.conflictType || 'concurrent_edit',
-            message: conflictData.error,
-            serverRecord: conflictData.serverRecord,
-            pendingStatus: 'draft',
-          });
-          return;
-        }
-
-        if (res.ok && contentType.includes('application/json')) {
-          const resData = await res.json();
-          setRecordId(resData.record.id);
-          setHasServerRecord(true);
-          setLoadedUpdatedAt(resData.record.updatedAt || null);
-          setRecordStatus(resData.record.status || 'draft');
-          removeFromSyncQueue(resData.record.id, activeBranch, date);
-          saveRecordToLocal(resData.record);
-          saveLocalDraft(activeBranch, date, resData.record);
-          if (editVersionRef.current === versionAtSchedule) {
-            hasUserEditedRef.current = false;
-          }
-          const savedWib = `${getJakartaTimeStr().slice(0, 5)} WIB`;
-          setAutosaveState('saved');
-          setAutosaveTime(savedWib);
-          setSyncStatus('saved');
-          setLastSavedTime(`${getJakartaTimeStr()} WIB`);
-        } else {
-          const errJson = await res.json().catch(() => null);
-          saveRecordToLocal(draftPayload);
-          addToSyncQueue(draftPayload);
-          setSyncStatus(res.status === 401 ? 'offline' : 'error');
-          setAutosaveState(res.status === 401 ? 'offline' : 'error');
-          setAutosaveError(
-            res.status === 401
-              ? 'Sesi kedaluwarsa, draf aman di antrean lokal'
-              : errJson?.error || 'Gagal menyimpan draf otomatis'
-          );
-        }
-      } catch {
-        saveRecordToLocal(draftPayload);
-        addToSyncQueue(draftPayload);
-        const offlineMode = !navigator.onLine;
-        setSyncStatus(offlineMode ? 'offline' : 'error');
-        setAutosaveState(offlineMode ? 'offline' : 'error');
-        setAutosaveError(offlineMode ? null : 'Koneksi terputus saat autosave');
-      }
+        forceOverwrite: false,
+        targetKey,
+      });
     }, 5500);
 
     return () => {
@@ -1388,56 +1658,37 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     conflictModal,
     recordStatus,
     isOnline,
-    recordId,
-    loadedUpdatedAt,
     totalOmset,
     totalPengeluaran,
     gulaDraftValidation.valid,
     gulaDraftValidation.error,
-    revisionInfo?.createdBy,
-    user?.name,
-    user?.role,
-    loadDataForBranchAndDate,
-    setSyncStatus,
-    setLastSavedTime,
+    executeSerializedSave,
   ]);
 
-  // Flush unsaved draft locally + keepalive request when tab hides / closes
+  // Flush unsaved draft locally + keepalive request when tab hides / closes (never races an in-flight save)
   const latestFlushRef = useRef<() => void>(() => {});
   latestFlushRef.current = () => {
-    if (isLoadingRecord || isInitialLoadRef.current || !hasUserEditedRef.current || recordStatus !== 'draft') {
+    if (isLoadingRecordRef.current || isInitialLoadRef.current || !hasUserEditedRef.current || recordStatusRef.current !== 'draft') {
       return;
     }
-    const now = new Date();
-    const editorName = user?.name || (user?.role === 'admin' ? 'Owner Teh Kota' : `Kasir ${activeBranch}`);
-    const payload: any = {
-      id: recordId || `rek_${activeBranch.toLowerCase()}_${date.replace(/-/g, '')}`,
-      branch: activeBranch,
-      date,
-      timeStr: getJakartaTimeStr(now),
-      createdAt: now.toISOString(),
-      updatedAt: now.toISOString(),
-      createdBy: revisionInfo?.createdBy || editorName,
-      status: 'draft',
-      stocks,
-      expenses,
-      totalOmset,
-      totalPengeluaran,
-      qris,
-      omsetAkhir,
-      gulaDetail: { gulaAmbil, gulaKemarin, sisaGula, gulaCair, habisGula },
-      catatanGrab,
-      catatanBarang,
-      notes,
-      isAutosave: true,
-      expectedUpdatedAt: loadedUpdatedAt || undefined,
-    };
-    if (!hasMeaningfulDraftContent(payload) || !gulaDraftValidation.valid) return;
-    saveLocalDraft(activeBranch, date, payload);
+    const mutationId = generateClientMutationId();
+    const { payload, snap, targetKey, nowIso } = buildCurrentPayload('draft', true, false, mutationId);
+    if (!hasMeaningfulDraftContent(payload) || !snap.gulaDraftValid) return;
+    saveLocalDraft(snap.branch, snap.date, payload);
+
+    // If a save is already in-flight for this record, only queue newer edits locally (never fire a competing POST)
+    if (recordSaveCoordinator.isBusy(targetKey)) {
+      if (editVersionRef.current > activeInFlightVersionRef.current) {
+        addToSyncQueue(payload);
+      }
+      return;
+    }
+
     addToSyncQueue(payload);
-    if (navigator.onLine) {
+    if (typeof navigator !== 'undefined' && navigator.onLine) {
+      recordSaveCoordinator.markOwnMutation(mutationId);
       const versionAtFlush = editVersionRef.current;
-      const compactStocks = stocks.map((s) => ({
+      const compactStocks = snap.stocks.map((s) => ({
         name: s.name,
         category: s.category,
         unit: s.unit,
@@ -1450,7 +1701,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
         ...(s.cupDetail ? { cupDetail: s.cupDetail } : {}),
         ...(s.soDetail ? { soDetail: s.soDetail } : {}),
       }));
-      const compactExpenses = expenses.map((e) => ({
+      const compactExpenses = snap.expenses.map((e) => ({
         id: e.id,
         name: e.name,
         amount: e.amount,
@@ -1473,6 +1724,9 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
         catatanBarang: payload.catatanBarang,
         notes: payload.notes,
         isAutosave: true,
+        clientId: payload.clientId,
+        deviceId: payload.deviceId,
+        clientMutationId: mutationId,
         ...(payload.expectedUpdatedAt ? { expectedUpdatedAt: payload.expectedUpdatedAt } : {}),
       };
       const serializedBody = JSON.stringify(networkPayload);
@@ -1488,16 +1742,33 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
           .then(async (res) => {
             if (!res.ok) return;
             const resData = await res.json().catch(() => null);
-            removeFromSyncQueue(payload.id, activeBranch, date);
+            removeSyncQueueByMutationId(mutationId);
+            removeSyncQueueIfNotNewer(snap.branch, snap.date, nowIso);
             if (resData?.record) {
-              setRecordId(resData.record.id);
-              setHasServerRecord(true);
-              setLoadedUpdatedAt(resData.record.updatedAt || null);
-              saveRecordToLocal(resData.record);
-              saveLocalDraft(activeBranch, date, resData.record);
-              if (editVersionRef.current === versionAtFlush) {
-                hasUserEditedRef.current = false;
+              if (resData.record.updatedAt) {
+                recordSaveCoordinator.setKnownUpdatedAt(targetKey, resData.record.updatedAt);
               }
+              if (activeKeyRef.current === targetKey) {
+                recordIdRef.current = resData.record.id;
+                hasServerRecordRef.current = true;
+                loadedUpdatedAtRef.current = resData.record.updatedAt || null;
+                setRecordId(resData.record.id);
+                setHasServerRecord(true);
+                setLoadedUpdatedAt(resData.record.updatedAt || null);
+                if (editVersionRef.current === versionAtFlush) {
+                  hasUserEditedRef.current = false;
+                }
+              }
+              saveRecordToLocal(resData.record);
+              saveLocalDraft(snap.branch, snap.date, resData.record);
+              broadcastTabRecordUpdate({
+                type: 'record_saved',
+                branch: snap.branch,
+                date: snap.date,
+                record: resData.record,
+                mutationId,
+                userId: snap.userId,
+              });
             }
           })
           .catch(() => null);
@@ -1510,7 +1781,12 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
   useEffect(() => {
     const onPageHide = () => latestFlushRef.current();
     window.addEventListener('pagehide', onPageHide);
-    return () => window.removeEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      if (followupAutosaveTimerRef.current) {
+        clearTimeout(followupAutosaveTimerRef.current);
+      }
+    };
   }, []);
 
   // Filter stocks by category and search

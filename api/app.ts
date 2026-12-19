@@ -254,7 +254,10 @@ app.use((req, res, next) => {
     }
     res.setHeader('Access-Control-Allow-Origin', originHeader);
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Client-Id, X-Device-Id, X-Mutation-Id'
+    );
   }
 
   if (req.method === 'OPTIONS') {
@@ -590,6 +593,13 @@ interface SyncClient {
 
 const sseClients: SyncClient[] = [];
 
+function normalizeClientMetaToken(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 128) return undefined;
+  return trimmed;
+}
+
 export function broadcastSyncEvent(payload: {
   event:
     | 'record_created'
@@ -609,6 +619,10 @@ export function broadcastSyncEvent(payload: {
   editedBy?: string;
   auditLog?: AuditLogEntry;
   isAutosave?: boolean;
+  sourceClientId?: string;
+  sourceDeviceId?: string;
+  sourceMutationId?: string;
+  sourceUserId?: string;
   timestamp: string;
 }) {
   const message = `data: ${JSON.stringify(payload)}\n\n`;
@@ -1362,7 +1376,14 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
       expectedUpdatedAt,
       forceOverwrite = false,
       isAutosave = false,
+      clientId: bodyClientId,
+      deviceId: bodyDeviceId,
+      clientMutationId: bodyMutationId,
     } = body;
+
+    const clientId = normalizeClientMetaToken(bodyClientId ?? req.headers['x-client-id']);
+    const deviceId = normalizeClientMetaToken(bodyDeviceId ?? req.headers['x-device-id']);
+    const clientMutationId = normalizeClientMetaToken(bodyMutationId ?? req.headers['x-mutation-id']);
 
     if (!branch || !date) {
       return res.status(400).json({ error: 'Cabang dan tanggal wajib diisi' });
@@ -1387,6 +1408,21 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
     const sameBranchDateRecord =
       !existingRecord ? await db.getRecordByBranchDate(branch, date) : existingRecord;
 
+    // Idempotency guard: safely return existing record when the exact same mutation is retried after a dropped response
+    if (
+      clientMutationId &&
+      sameBranchDateRecord &&
+      sameBranchDateRecord.lastMutationId === clientMutationId &&
+      (!sameBranchDateRecord.lastEditedByUserId || sameBranchDateRecord.lastEditedByUserId === req.authUser!.id)
+    ) {
+      return res.json({
+        success: true,
+        deduplicated: true,
+        message: 'Perubahan sudah tersimpan di database pusat.',
+        record: sameBranchDateRecord,
+      });
+    }
+
     // Guard: Never allow any draft save (autosave or manual Simpan Draf) to downgrade an already-finalized record
     if (isDraftSave && sameBranchDateRecord && sameBranchDateRecord.status !== 'draft') {
       return res.status(409).json({
@@ -1407,13 +1443,28 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
       });
     }
 
-    // Prevent silent concurrent overwrite if another device edited while this user was editing
+    // Prevent silent concurrent overwrite if another device or different user edited while this user was editing.
+    // Same-tab retries/keepalive or same-device same-user tabs never trigger false multi-device conflicts.
+    const isSameTabOrigin = Boolean(
+      clientId &&
+        sameBranchDateRecord?.lastClientId &&
+        clientId === sameBranchDateRecord.lastClientId &&
+        sameBranchDateRecord.lastEditedByUserId === req.authUser!.id
+    );
+    const isSameDeviceSession = Boolean(
+      deviceId &&
+        sameBranchDateRecord?.lastDeviceId &&
+        deviceId === sameBranchDateRecord.lastDeviceId &&
+        sameBranchDateRecord.lastEditedByUserId === req.authUser!.id
+    );
     if (
       expectedUpdatedAt &&
       sameBranchDateRecord &&
       sameBranchDateRecord.updatedAt &&
       sameBranchDateRecord.updatedAt !== expectedUpdatedAt &&
-      !forceOverwrite
+      !forceOverwrite &&
+      !isSameTabOrigin &&
+      !isSameDeviceSession
     ) {
       return res.status(409).json({
         error: `Konflik Edit: Rekapan ini baru saja diperbarui oleh ${sameBranchDateRecord.lastEditedBy || sameBranchDateRecord.createdBy} pada ${new Date(sameBranchDateRecord.updatedAt).toLocaleTimeString('id-ID')} WIB.`,
@@ -1649,6 +1700,10 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
       createdBy: targetExisting ? targetExisting.createdBy : editorName,
       lastEditedBy: isUpdate ? editorName : undefined,
       lastEditedAt: isUpdate ? now : undefined,
+      lastEditedByUserId: req.authUser!.id,
+      lastClientId: clientId,
+      lastDeviceId: deviceId,
+      lastMutationId: clientMutationId,
       revisionCount: targetExisting
         ? (targetExisting.revisionCount || 0) + (changes.length > 0 && !isAutosave ? 1 : 0)
         : 0,
@@ -1701,6 +1756,10 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
       editedBy: editorName,
       auditLog: auditEntry,
       isAutosave,
+      sourceClientId: clientId,
+      sourceDeviceId: deviceId,
+      sourceMutationId: clientMutationId,
+      sourceUserId: req.authUser!.id,
       timestamp: now,
     });
 
@@ -1711,6 +1770,9 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
         date: subRec.date,
         record: subRec,
         editedBy: editorName,
+        sourceClientId: clientId,
+        sourceDeviceId: deviceId,
+        sourceUserId: req.authUser!.id,
         timestamp: subRec.updatedAt || now,
       });
     }
@@ -2663,15 +2725,19 @@ app.post('/api/backups/:id/restore', requireAuth, requireAdmin, backupRateLimite
 
 // 12. Batch Offline Sync (Protected by Auth + RBAC + Recalculation + Batch Queries)
 app.post('/api/sync', requireAuth, wrapAsync(async (req: AuthedRequest, res) => {
-  const { queue } = req.body || {};
+  const { queue, clientId: bodyClientId, deviceId: bodyDeviceId } = req.body || {};
   if (!Array.isArray(queue) || queue.length === 0) {
     return res.json({ synced: 0, records: [] });
   }
+
+  const requestClientId = normalizeClientMetaToken(bodyClientId ?? req.headers['x-client-id']);
+  const requestDeviceId = normalizeClientMetaToken(bodyDeviceId ?? req.headers['x-device-id']);
 
   let count = 0;
   let skippedDeleted = 0;
   let skippedFinalized = 0;
   let skippedConflict = 0;
+  let skippedSuperseded = 0;
   const syncedRecords: RekapRecord[] = [];
   const conflicts: Array<{ branch: string; date: string; conflictType: 'already_finalized' | 'concurrent_edit' }> = [];
   const editorName = req.authUser!.name || req.authUser!.username;
@@ -2714,10 +2780,19 @@ app.post('/api/sync', requireAuth, wrapAsync(async (req: AuthedRequest, res) => 
 
   for (const item of queue) {
     if (item.action === 'save_record' && item.record) {
-      const rec = item.record as RekapRecord & { expectedUpdatedAt?: string };
+      const rec = item.record as RekapRecord & {
+        expectedUpdatedAt?: string;
+        clientId?: string;
+        deviceId?: string;
+        clientMutationId?: string;
+      };
       if (!rec.branch || !rec.date || !canAccessBranch(req.authUser!, rec.branch)) {
         continue;
       }
+
+      const itemClientId = normalizeClientMetaToken(item.clientId ?? rec.clientId ?? requestClientId);
+      const itemDeviceId = normalizeClientMetaToken(item.deviceId ?? rec.deviceId ?? requestDeviceId);
+      const itemMutationId = normalizeClientMetaToken(item.clientMutationId ?? rec.clientMutationId);
 
       // Guard: Never allow stale offline sync items to resurrect records deleted/reset more recently
       const queuedTime = new Date(item.queuedAt || 0).getTime();
@@ -2741,6 +2816,18 @@ app.post('/api/sync', requireAuth, wrapAsync(async (req: AuthedRequest, res) => 
       const existing = existingMap.get(mapKey);
       const baseline = serverBaselineMap.get(mapKey);
 
+      // Idempotency guard: if this exact mutation was already committed online before timeout/reconnect
+      if (
+        itemMutationId &&
+        existing &&
+        existing.lastMutationId === itemMutationId &&
+        (!existing.lastEditedByUserId || existing.lastEditedByUserId === req.authUser!.id)
+      ) {
+        skippedSuperseded++;
+        syncedRecords.push(existing);
+        continue;
+      }
+
       // Guard: Never allow offline queued draft to downgrade an already-FINAL / auto-closed record.
       // Kasir may sync FINAL revisions for their own branch (branch access already checked above).
       if (
@@ -2760,11 +2847,26 @@ app.post('/api/sync', requireAuth, wrapAsync(async (req: AuthedRequest, res) => 
         const staleExpected = Boolean(rec.expectedUpdatedAt && baseline.updatedAt !== rec.expectedUpdatedAt);
         const serverNewerThanQueue =
           Number.isFinite(queuedTime) && queuedTime > 0 && Number.isFinite(baselineUpdatedMs) && baselineUpdatedMs > queuedTime;
+        const sameDeviceAndUser = Boolean(
+          itemDeviceId &&
+            baseline.lastDeviceId &&
+            itemDeviceId === baseline.lastDeviceId &&
+            baseline.lastEditedByUserId === req.authUser!.id
+        );
         if (staleExpected || serverNewerThanQueue) {
-          skippedConflict++;
-          conflicts.push({ branch: rec.branch, date: rec.date, conflictType: 'concurrent_edit' });
-          syncedRecords.push(baseline);
-          continue;
+          if (sameDeviceAndUser && serverNewerThanQueue) {
+            // Same device & user already saved a newer version online — safely drop superseded offline item without alarming as external conflict
+            skippedSuperseded++;
+            syncedRecords.push(baseline);
+            continue;
+          }
+          if (!sameDeviceAndUser) {
+            skippedConflict++;
+            conflicts.push({ branch: rec.branch, date: rec.date, conflictType: 'concurrent_edit' });
+            syncedRecords.push(baseline);
+            continue;
+          }
+          // sameDeviceAndUser && !serverNewerThanQueue: this offline edit is strictly newer than server's prior save from the same device
         }
       }
 
@@ -2854,6 +2956,10 @@ app.post('/api/sync', requireAuth, wrapAsync(async (req: AuthedRequest, res) => 
         createdBy: existing ? existing.createdBy : rec.createdBy || editorName,
         lastEditedBy: existing ? editorName : undefined,
         lastEditedAt: existing ? now : undefined,
+        lastEditedByUserId: req.authUser!.id,
+        lastClientId: itemClientId,
+        lastDeviceId: itemDeviceId,
+        lastMutationId: itemMutationId,
         revisionCount: (existing?.revisionCount || 0) + (existing ? 1 : 0),
         stocks: normalizedStocks,
         totalOmset: computedTotalOmset,
@@ -2901,6 +3007,9 @@ app.post('/api/sync', requireAuth, wrapAsync(async (req: AuthedRequest, res) => 
       event: 'batch_sync',
       branch: req.authUser!.branch,
       editedBy: editorName,
+      sourceClientId: requestClientId,
+      sourceDeviceId: requestDeviceId,
+      sourceUserId: req.authUser!.id,
       timestamp: new Date().toISOString(),
     });
   }
@@ -2910,6 +3019,7 @@ app.post('/api/sync', requireAuth, wrapAsync(async (req: AuthedRequest, res) => 
     skippedDeleted,
     skippedFinalized,
     skippedConflict,
+    skippedSuperseded,
     conflicts,
     records: syncedRecords,
     message: `${count} rekapan berhasil disinkronkan`,

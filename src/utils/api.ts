@@ -1,3 +1,5 @@
+import { getClientDeviceId, getClientTabId } from './saveCoordinator';
+
 const TOKEN_KEY = 'tehkota_auth_token';
 
 export function getStoredAuthToken(): string | null {
@@ -10,6 +12,14 @@ export function getAuthHeaders(extraHeaders?: Record<string, string>): Record<st
   const headers: Record<string, string> = {
     ...(extraHeaders || {}),
   };
+  if (typeof window !== 'undefined') {
+    if (!headers['X-Client-Id'] && !headers['x-client-id']) {
+      headers['X-Client-Id'] = getClientTabId();
+    }
+    if (!headers['X-Device-Id'] && !headers['x-device-id']) {
+      headers['X-Device-Id'] = getClientDeviceId();
+    }
+  }
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
   }
