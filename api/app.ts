@@ -1396,12 +1396,7 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
       });
     }
 
-    // RBAC Guard: Kasir cannot overwrite or revise an already-FINAL / historical finalized record
-    if (sameBranchDateRecord && sameBranchDateRecord.status !== 'draft' && req.authUser!.role !== 'admin') {
-      return res.status(403).json({
-        error: `Akses ditolak: Rekapan Cabang ${branch} tanggal ${date} sudah berstatus FINAL dan hanya dapat diubah oleh Owner.`,
-      });
-    }
+    // Branch isolation is already enforced via canAccessBranch above; Kasir may revise FINAL records of their own branch with full audit trail.
 
     // Prevent silent duplicate creation
     if (mode === 'create' && sameBranchDateRecord && sameBranchDateRecord.status !== 'draft' && !forceOverwrite) {
@@ -1749,11 +1744,7 @@ app.delete('/api/records/:id', requireAuth, sensitiveAdminRateLimiter, async (re
         error: `Akses ditolak: Anda tidak memiliki izin menghapus rekapan Cabang ${existing.branch}.`,
       });
     }
-    if (existing.status !== 'draft' && req.authUser!.role !== 'admin') {
-      return res.status(403).json({
-        error: `Akses ditolak: Rekapan Cabang ${existing.branch} tanggal ${existing.date} sudah berstatus FINAL dan hanya dapat dihapus oleh Owner.`,
-      });
-    }
+    // Branch isolation is already enforced via canAccessBranch above; Kasir may delete FINAL records of their own branch with full audit trail.
 
     const now = new Date().toISOString();
     const deleteResult = await db.deleteRecordWithAudit(id, (deleted) => ({
@@ -2750,12 +2741,12 @@ app.post('/api/sync', requireAuth, wrapAsync(async (req: AuthedRequest, res) => 
       const existing = existingMap.get(mapKey);
       const baseline = serverBaselineMap.get(mapKey);
 
-      // Guard: Never allow offline queued draft to downgrade an already-FINAL / auto-closed record,
-      // and never allow non-admin (kasir) to overwrite an already-FINAL record
+      // Guard: Never allow offline queued draft to downgrade an already-FINAL / auto-closed record.
+      // Kasir may sync FINAL revisions for their own branch (branch access already checked above).
       if (
         existing &&
         existing.status !== 'draft' &&
-        (rec.status === 'draft' || req.authUser!.role !== 'admin')
+        rec.status === 'draft'
       ) {
         skippedFinalized++;
         conflicts.push({ branch: rec.branch, date: rec.date, conflictType: 'already_finalized' });

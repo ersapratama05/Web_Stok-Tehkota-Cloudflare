@@ -140,13 +140,10 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
   const loadAbortRef = useRef<AbortController | null>(null);
   latestStocksRef.current = stocks;
 
-  const isFinalLockedForKasir = recordStatus !== 'draft' && user?.role !== 'admin';
-
   const markUserEdited = useCallback(() => {
-    if (recordStatus !== 'draft' && user?.role !== 'admin') return;
     hasUserEditedRef.current = true;
     editVersionRef.current += 1;
-  }, [recordStatus, user?.role]);
+  }, []);
 
   // Calculations
   const totalPengeluaran = calculateTotalPengeluaran(expenses);
@@ -837,13 +834,6 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
   // Reset current form for revision (confirmed via in-app modal)
   const executeResetCurrentForm = async () => {
     setShowResetConfirm(false);
-    if (isFinalLockedForKasir) {
-      setSaveMessage({
-        text: 'Rekapan sudah berstatus FINAL dan hanya dapat direset atau dihapus oleh Owner.',
-        type: 'error',
-      });
-      return;
-    }
     const targetId = recordId || `rek_${activeBranch.toLowerCase()}_${date.replace(/-/g, '')}`;
 
     try {
@@ -940,13 +930,6 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
 
   // Save Record (Save as Draft or Save Final with Gula validation & conflict guard)
   const handleSaveRecord = async (statusToSave: 'draft' | 'saved' = 'saved', forceOverwrite = false) => {
-    if (isFinalLockedForKasir) {
-      setSaveMessage({
-        text: 'Rekapan tanggal ini sudah berstatus FINAL. Hubungi Owner jika memerlukan revisi.',
-        type: 'error',
-      });
-      return;
-    }
     if (localAutosaveTimerRef.current) {
       clearTimeout(localAutosaveTimerRef.current);
       localAutosaveTimerRef.current = null;
@@ -1647,45 +1630,43 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
               <span>Muat Ulang</span>
             </button>
 
-            {!isFinalLockedForKasir && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setShowResetConfirm(true)}
-                  className="flex items-center gap-1 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 px-3 py-1.5 rounded-lg border border-rose-200 transition"
-                  title="Reset rekapan tanggal ini agar dapat direvisi / diisi ulang"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Reset</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={isSaving}
-                  onClick={() => handleSaveRecord('draft')}
-                  className="text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 px-3 py-1.5 rounded-lg transition disabled:opacity-50"
-                  title="Simpan sebagai draf sekarang"
-                >
-                  Simpan Draf
-                </button>
-                <button
-                  type="button"
-                  disabled={isSaving || !gulaValidation.valid}
-                  onClick={() => handleSaveRecord('saved')}
-                  className="flex items-center gap-1.5 text-xs font-bold text-white bg-emerald-800 hover:bg-emerald-700 px-3.5 py-1.5 rounded-lg shadow-sm transition active:scale-95 disabled:opacity-50"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  <span>{isSaving ? 'Menyimpan...' : hasServerRecord ? 'Simpan Perubahan' : 'Simpan Rekapan'}</span>
-                </button>
-              </>
+            <button
+              type="button"
+              onClick={() => setShowResetConfirm(true)}
+              className="flex items-center gap-1 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 px-3 py-1.5 rounded-lg border border-rose-200 transition"
+              title="Hapus / reset rekapan tanggal ini agar dapat diisi ulang"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{recordStatus !== 'draft' ? 'Hapus / Reset' : 'Reset'}</span>
+            </button>
+            {recordStatus === 'draft' && (
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => handleSaveRecord('draft')}
+                className="text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 px-3 py-1.5 rounded-lg transition disabled:opacity-50"
+                title="Simpan sebagai draf sekarang"
+              >
+                Simpan Draf
+              </button>
             )}
+            <button
+              type="button"
+              disabled={isSaving || !gulaValidation.valid}
+              onClick={() => handleSaveRecord('saved')}
+              className="flex items-center gap-1.5 text-xs font-bold text-white bg-emerald-800 hover:bg-emerald-700 px-3.5 py-1.5 rounded-lg shadow-sm transition active:scale-95 disabled:opacity-50"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{isSaving ? 'Menyimpan...' : hasServerRecord ? 'Simpan Perubahan' : 'Simpan Rekapan'}</span>
+            </button>
           </div>
         </div>
 
-        {isFinalLockedForKasir && (
+        {recordStatus !== 'draft' && hasServerRecord && (
           <div className="p-3 rounded-xl text-xs bg-emerald-50 text-emerald-950 border border-emerald-300 flex items-center gap-2 font-semibold">
             <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
             <span>
-              Rekapan Cabang {activeBranch} tanggal {formatDateIndo(date)} sudah berstatus FINAL dan terkunci. Perubahan atau penghapusan data FINAL hanya dapat dilakukan oleh Owner.
+              Rekapan Cabang {activeBranch} tanggal {formatDateIndo(date)} berstatus FINAL. Perubahan atau penghapusan dapat dilakukan langsung sesuai akses cabang dan akan tercatat di riwayat audit.
             </span>
           </div>
         )}
@@ -2543,31 +2524,25 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            {isFinalLockedForKasir ? (
-              <span className="px-4 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold">
-                Terkunci (Final) • Hubungi Owner untuk Revisi
-              </span>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  disabled={isSaving}
-                  onClick={() => handleSaveRecord('draft')}
-                  className="px-3 sm:px-4 py-2.5 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold transition disabled:opacity-50"
-                >
-                  Simpan Draf
-                </button>
-                <button
-                  type="button"
-                  disabled={isSaving || !gulaValidation.valid}
-                  onClick={() => handleSaveRecord('saved')}
-                  className="flex items-center gap-2 px-4 sm:px-6 py-2.5 rounded-xl bg-[#064e3b] hover:bg-[#047857] text-white text-xs sm:text-sm font-bold shadow-md hover:shadow-lg transition active:scale-95 disabled:opacity-50"
-                >
-                  <Save className="w-4 h-4" />
-                  <span>{isSaving ? 'Sedang menyimpan...' : hasServerRecord ? 'Simpan Perubahan' : 'Simpan Rekapan'}</span>
-                </button>
-              </>
+            {recordStatus === 'draft' && (
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => handleSaveRecord('draft')}
+                className="px-3 sm:px-4 py-2.5 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold transition disabled:opacity-50"
+              >
+                Simpan Draf
+              </button>
             )}
+            <button
+              type="button"
+              disabled={isSaving || !gulaValidation.valid}
+              onClick={() => handleSaveRecord('saved')}
+              className="flex items-center gap-2 px-4 sm:px-6 py-2.5 rounded-xl bg-[#064e3b] hover:bg-[#047857] text-white text-xs sm:text-sm font-bold shadow-md hover:shadow-lg transition active:scale-95 disabled:opacity-50"
+            >
+              <Save className="w-4 h-4" />
+              <span>{isSaving ? 'Sedang menyimpan...' : hasServerRecord ? 'Simpan Perubahan' : 'Simpan Rekapan'}</span>
+            </button>
           </div>
         </div>
       </div>

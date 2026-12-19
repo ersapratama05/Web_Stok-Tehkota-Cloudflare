@@ -49,9 +49,8 @@ export const HistoryDetailModal: React.FC<HistoryDetailModalProps> = ({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [showAuditLogs, setShowAuditLogs] = useState(false);
 
-  // Permission check: Owner can edit/delete any record; Kasir can only edit/delete DRAFT of their own branch
-  const isFinalLockedForKasir = user?.role !== 'admin' && record.status !== 'draft';
-  const canEdit = user?.role === 'admin' || (user?.branch === record.branch && !isFinalLockedForKasir);
+  // Permission check: Owner can edit/delete any branch; Kasir can edit/delete DRAFT and FINAL records of their own branch
+  const canEdit = user?.role === 'admin' || user?.branch === record.branch;
 
   const handleDelete = async () => {
     setIsDeleting(true);
@@ -168,9 +167,7 @@ export const HistoryDetailModal: React.FC<HistoryDetailModalProps> = ({
               <span className="text-xs text-slate-600 bg-slate-200/80 px-2.5 py-1.5 rounded-lg font-semibold flex items-center gap-1">
                 <ShieldAlert className="w-3.5 h-3.5 text-amber-700" />
                 <span>
-                  {isFinalLockedForKasir
-                    ? 'Data FINAL terkunci • Hanya Owner yang dapat merevisi atau menghapus'
-                    : `Hanya Kasir ${record.branch} & Owner yang dapat mengedit`}
+                  {`Hanya Kasir ${record.branch} & Owner yang dapat mengedit atau menghapus`}
                 </span>
               </span>
             )}

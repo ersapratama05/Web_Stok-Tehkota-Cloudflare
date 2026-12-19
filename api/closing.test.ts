@@ -3056,7 +3056,7 @@ test('Stage 4: Rate limiting login, penolakan JWT ?token= URL, SSE short-lived t
   }
 });
 
-test('Stage 4: RBAC melindungi rekapan FINAL dari edit/hapus kasir sementara Quick Login 1-klik tetap berjalan tanpa PIN', async (t) => {
+test('Stage 4: RBAC memisahkan cabang sambil mengizinkan kasir edit/hapus/sync rekapan FINAL cabangnya sendiri dengan audit trail & Quick Login 1-klik tetap tanpa PIN', async (t) => {
   clearAuthUserCache();
   clearRateLimits();
   const finalRec = makeRecord({
@@ -3131,7 +3131,7 @@ test('Stage 4: RBAC melindungi rekapan FINAL dari edit/hapus kasir sementara Qui
     assert.equal(quickJson.user.branch, 'Sompok');
     const kasirToken = quickJson.token;
 
-    // 2. Kasir DILARANG mengubah data FINAL lewat POST /api/records -> 403
+    // 2. Kasir Sompok DIIZINKAN mengubah data FINAL cabangnya sendiri lewat POST /api/records -> 200 & audit tercatat
     const kasirOverwriteFinal = await fetch(`${baseUrl}/api/records`, {
       method: 'POST',
       headers: {
@@ -3141,22 +3141,33 @@ test('Stage 4: RBAC melindungi rekapan FINAL dari edit/hapus kasir sementara Qui
       body: JSON.stringify({
         ...finalRec,
         status: 'saved',
-        omsetAkhir: 999,
+        omsetAkhir: 1600000,
         forceOverwrite: true,
       }),
     });
-    assert.equal(kasirOverwriteFinal.status, 403);
-    assert.equal(store.records.find((r) => r.id === finalRec.id)?.omsetAkhir, 1500000);
+    assert.equal(kasirOverwriteFinal.status, 200);
+    assert.equal(store.records.find((r) => r.id === finalRec.id)?.omsetAkhir, 1600000);
+    assert.ok(store.auditLogs.some((l) => l.recordId === finalRec.id && l.branch === 'Sompok'));
 
-    // 3. Kasir DILARANG menghapus data FINAL lewat DELETE /api/records/:id -> 403
-    const kasirDeleteFinal = await fetch(`${baseUrl}/api/records/${finalRec.id}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${kasirToken}` },
+    // 2b. Draf lama tetap TIDAK boleh menurunkan status FINAL menjadi draft -> 409 already_finalized
+    const kasirDowngradeFinal = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${kasirToken}`,
+      },
+      body: JSON.stringify({
+        ...finalRec,
+        status: 'draft',
+        omsetAkhir: 111,
+        forceOverwrite: true,
+      }),
     });
-    assert.equal(kasirDeleteFinal.status, 403);
-    assert.ok(store.records.find((r) => r.id === finalRec.id));
+    assert.equal(kasirDowngradeFinal.status, 409);
+    assert.equal((await kasirDowngradeFinal.json()).conflictType, 'already_finalized');
+    assert.equal(store.records.find((r) => r.id === finalRec.id)?.status, 'saved');
 
-    // 4. Kasir DILARANG menimpa data FINAL lewat offline sync (/api/sync) -> skippedFinalized & data aman
+    // 3. Kasir Sompok DIIZINKAN menyinkronkan revisi FINAL cabangnya sendiri lewat /api/sync
     const kasirSyncFinal = await fetch(`${baseUrl}/api/sync`, {
       method: 'POST',
       headers: {
@@ -3168,11 +3179,11 @@ test('Stage 4: RBAC melindungi rekapan FINAL dari edit/hapus kasir sementara Qui
           {
             id: 'q_final_1',
             action: 'save_record',
-            queuedAt: new Date(Date.now() + 1000).toISOString(),
+            queuedAt: new Date(Date.now() + 5000).toISOString(),
             record: {
               ...finalRec,
               status: 'saved',
-              omsetAkhir: 111,
+              omsetAkhir: 1650000,
             },
           },
         ],
@@ -3180,11 +3191,100 @@ test('Stage 4: RBAC melindungi rekapan FINAL dari edit/hapus kasir sementara Qui
     });
     assert.equal(kasirSyncFinal.status, 200);
     const syncJson = await kasirSyncFinal.json();
-    assert.equal(syncJson.skippedFinalized, 1);
-    assert.equal(syncJson.synced, 0);
-    assert.equal(store.records.find((r) => r.id === finalRec.id)?.omsetAkhir, 1500000);
+    assert.equal(syncJson.synced, 1);
+    assert.equal(syncJson.skippedFinalized, 0);
+    assert.equal(store.records.find((r) => r.id === finalRec.id)?.omsetAkhir, 1650000);
 
-    // 5. Kasir TETAP dapat mengedit dan menghapus rekapan yang masih berstatus DRAF miliknya sendiri
+    // 3b. Draf offline di /api/sync tetap TIDAK boleh menurunkan status FINAL menjadi draft
+    const kasirSyncDraftDowngrade = await fetch(`${baseUrl}/api/sync`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${kasirToken}`,
+      },
+      body: JSON.stringify({
+        queue: [
+          {
+            id: 'q_draft_downgrade_1',
+            action: 'save_record',
+            queuedAt: new Date(Date.now() + 6000).toISOString(),
+            record: {
+              ...finalRec,
+              status: 'draft',
+              omsetAkhir: 111,
+            },
+          },
+        ],
+      }),
+    });
+    assert.equal(kasirSyncDraftDowngrade.status, 200);
+    const downgradeSyncJson = await kasirSyncDraftDowngrade.json();
+    assert.equal(downgradeSyncJson.skippedFinalized, 1);
+    assert.equal(store.records.find((r) => r.id === finalRec.id)?.status, 'saved');
+
+    // 4. Kasir Sompok TETAP DILARANG mengakses/mengedit/menghapus data Cabang Suyudono -> 403
+    const suyudonoFinal = makeRecord({
+      id: 'rek_suyudono_20261215',
+      branch: 'Suyudono',
+      date: '2026-12-15',
+      status: 'saved',
+      omsetAkhir: 900000,
+    });
+    store.records.push(suyudonoFinal);
+
+    const crossEdit = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${kasirToken}`,
+      },
+      body: JSON.stringify({
+        ...suyudonoFinal,
+        status: 'saved',
+        omsetAkhir: 123,
+        forceOverwrite: true,
+      }),
+    });
+    assert.equal(crossEdit.status, 403);
+
+    const crossDelete = await fetch(`${baseUrl}/api/records/${suyudonoFinal.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${kasirToken}` },
+    });
+    assert.equal(crossDelete.status, 403);
+    assert.ok(store.records.find((r) => r.id === suyudonoFinal.id));
+
+    // 5. Kasir Sompok DIIZINKAN menghapus data FINAL cabangnya sendiri lewat DELETE /api/records/:id -> 200 & audit tercatat
+    const kasirDeleteFinal = await fetch(`${baseUrl}/api/records/${finalRec.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${kasirToken}` },
+    });
+    assert.equal(kasirDeleteFinal.status, 200);
+    assert.equal(store.records.find((r) => r.id === finalRec.id), undefined);
+    assert.ok(
+      store.auditLogs.some(
+        (l) => l.recordId === finalRec.id && l.changes?.some((c) => c.field === 'delete')
+      )
+    );
+
+    // 6. Owner (admin) tetap berwenang penuh mengubah data FINAL di kedua cabang
+    const ownerEditFinal = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        ...suyudonoFinal,
+        status: 'saved',
+        omsetAkhir: 1750000,
+        forceOverwrite: true,
+      }),
+    });
+    assert.equal(ownerEditFinal.status, 200);
+    assert.equal(store.records.find((r) => r.id === suyudonoFinal.id)?.omsetAkhir, 1750000);
+
+    // 7. Kasir tetap dapat mengedit rekapan yang masih berstatus DRAF miliknya sendiri
     const kasirEditDraft = await fetch(`${baseUrl}/api/records`, {
       method: 'POST',
       headers: {
@@ -3199,23 +3299,6 @@ test('Stage 4: RBAC melindungi rekapan FINAL dari edit/hapus kasir sementara Qui
     });
     assert.equal(kasirEditDraft.status, 200);
     assert.equal(store.records.find((r) => r.id === draftRec.id)?.omsetAkhir, 650000);
-
-    // 6. Owner (admin) tetap berwenang penuh mengubah data FINAL
-    const ownerEditFinal = await fetch(`${baseUrl}/api/records`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${ownerToken}`,
-      },
-      body: JSON.stringify({
-        ...finalRec,
-        status: 'saved',
-        omsetAkhir: 1750000,
-        forceOverwrite: true,
-      }),
-    });
-    assert.equal(ownerEditFinal.status, 200);
-    assert.equal(store.records.find((r) => r.id === finalRec.id)?.omsetAkhir, 1750000);
   } finally {
     clearRateLimits();
     await new Promise<void>((resolve) => server.close(() => resolve()));
