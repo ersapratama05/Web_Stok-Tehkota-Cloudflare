@@ -708,6 +708,13 @@ class UnifiedDatabase {
   private mode: 'postgresql' | 'file' = 'file';
   private initError: string | null = null;
   private nextPostgresRetryAt = 0;
+  private workerSchemaVerified = false;
+  private workerBootstrapDone = false;
+
+  resetWorkerBootstrapState(): void {
+    this.workerSchemaVerified = false;
+    this.workerBootstrapDone = false;
+  }
 
   getActiveClient(): (Client | PoolClient) | null {
     const store = dbRequestStorage.getStore();
@@ -744,8 +751,10 @@ class UnifiedDatabase {
   }
 
   async init(): Promise<void> {
-    if (this.getActiveClient()) {
+    const activeClient = this.getActiveClient();
+    if (activeClient) {
       this.mode = 'postgresql';
+      await this.ensureWorkerPostgresReady(activeClient);
       return;
     }
     if (
@@ -760,6 +769,29 @@ class UnifiedDatabase {
       this.initPromise = this._initialize();
     }
     return this.initPromise;
+  }
+
+  private async ensureWorkerPostgresReady(client: Client | PoolClient): Promise<void> {
+    if (this.workerBootstrapDone) {
+      return;
+    }
+    const isWorkersScope = Boolean(
+      process.env.CLOUDFLARE_WORKERS || process.env.CF_PAGES || process.env.HYPERDRIVE_URL
+    );
+    if (!isWorkersScope) {
+      return;
+    }
+    if (process.env.SKIP_DB_BOOTSTRAP === '1' || process.env.SKIP_DB_INIT === '1') {
+      return;
+    }
+
+    if (!this.workerSchemaVerified) {
+      await this.ensurePostgresSchema(client, { tablesOnly: true });
+      this.workerSchemaVerified = true;
+    }
+
+    await this.ensureDefaultUsersIfEmpty(client, true);
+    this.workerBootstrapDone = true;
   }
 
   private async _initialize(): Promise<void> {
@@ -779,11 +811,16 @@ class UnifiedDatabase {
         });
 
         if (!shouldSkipSchemaBootstrap()) {
-          await this.ensurePostgresSchema();
+          await this.ensurePostgresSchema(this.pool);
           await this.migrateFileToPostgresIfEmpty();
         } else {
           // Verify connectivity with 1 fast query on cold start
           await this.pool.query('SELECT 1');
+          // On Workers/Hyperdrive URL mode without explicit opt-out, ensure required tables & base accounts exist (no dummy records!)
+          if (process.env.SKIP_DB_BOOTSTRAP !== '1' && process.env.SKIP_DB_INIT !== '1') {
+            await this.ensurePostgresSchema(this.pool, { tablesOnly: true });
+            await this.ensureDefaultUsersIfEmpty(this.pool, false);
+          }
         }
         this.mode = 'postgresql';
         this.nextPostgresRetryAt = 0;
@@ -814,37 +851,111 @@ class UnifiedDatabase {
     this.mode = 'file';
   }
 
-  private async ensurePostgresSchema(): Promise<void> {
-    if (!this.pool) return;
-    // Fast read-only catalog check avoids taking DDL ShareUpdateExclusiveLock on every serverless cold start
+  private async ensureDefaultUsersIfEmpty(
+    executor: Client | PoolClient | Pool,
+    isDedicatedClient: boolean
+  ): Promise<void> {
+    // Fast read-only check: avoid opening transactions or hashing passwords when accounts already exist
+    const userExistsRes = await executor.query('SELECT 1 FROM tk_users LIMIT 1');
+    if ((userExistsRes.rowCount || 0) > 0) {
+      return;
+    }
+
+    const client: Client | PoolClient = isDedicatedClient
+      ? (executor as Client | PoolClient)
+      : await (executor as Pool).connect();
+    const shouldRelease = !isDedicatedClient;
+
     try {
-      const check = await this.pool.query(
-        `SELECT to_regclass('public.tk_users') IS NOT NULL AS u,
-                to_regclass('public.tk_records') IS NOT NULL AS r,
-                to_regclass('public.tk_transfers') IS NOT NULL AS t,
-                to_regclass('public.tk_audit_logs') IS NOT NULL AS a,
-                to_regclass('public.tk_backups') IS NOT NULL AS b,
-                to_regclass('public.tk_app_meta') IS NOT NULL AS m,
-                to_regclass('public.tk_closing_logs') IS NOT NULL AS c,
-                to_regclass('public.idx_tk_records_updated_at') IS NOT NULL AS iru,
-                to_regclass('public.idx_tk_records_date') IS NOT NULL AS ird,
-                to_regclass('public.idx_tk_records_draft_branch_date') IS NOT NULL AS irdbd,
-                to_regclass('public.idx_tk_records_status_expr') IS NOT NULL AS irse,
-                to_regclass('public.idx_tk_transfers_updated_at') IS NOT NULL AS itu,
-                to_regclass('public.idx_tk_transfers_sender_date') IS NOT NULL AS itsd,
-                to_regclass('public.idx_tk_transfers_receiver_date') IS NOT NULL AS itrd,
-                to_regclass('public.idx_tk_audit_record_ts') IS NOT NULL AS iar,
-                to_regclass('public.idx_tk_audit_branch_ts') IS NOT NULL AS iab`
-      );
+      await client.query('BEGIN');
+      // Best-effort transaction-scoped advisory lock to serialize concurrent cold-start requests across isolates
+      try {
+        await client.query('SAVEPOINT sp_tk_user_seed_lock');
+        await client.query('SELECT pg_advisory_xact_lock(928374651)');
+        await client.query('RELEASE SAVEPOINT sp_tk_user_seed_lock');
+      } catch {
+        await client.query('ROLLBACK TO SAVEPOINT sp_tk_user_seed_lock').catch(() => {});
+      }
+
+      const recheck = await client.query('SELECT 1 FROM tk_users LIMIT 1');
+      if ((recheck.rowCount || 0) === 0) {
+        const defaultUsers = await createDefaultUsers();
+        for (const u of defaultUsers) {
+          await client.query(
+            `INSERT INTO tk_users (id, username, password_hash, name, email, role, branch, active, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+             ON CONFLICT DO NOTHING`,
+            [
+              u.id,
+              u.username,
+              u.passwordHash,
+              u.name,
+              u.email,
+              u.role,
+              u.branch,
+              u.active !== false,
+              u.updatedAt || new Date().toISOString(),
+            ]
+          );
+        }
+      }
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      if (shouldRelease) {
+        (client as PoolClient).release();
+      }
+    }
+  }
+
+  private async ensurePostgresSchema(
+    executor?: Client | PoolClient | Pool,
+    options?: { tablesOnly?: boolean }
+  ): Promise<void> {
+    const target = executor || this.pool;
+    if (!target) return;
+    const tablesOnly = Boolean(options?.tablesOnly);
+
+    // Fast read-only catalog check avoids taking DDL ShareUpdateExclusiveLock on every cold start
+    try {
+      const checkSql = tablesOnly
+        ? `SELECT to_regclass('public.tk_users') IS NOT NULL AS u,
+                  to_regclass('public.tk_records') IS NOT NULL AS r,
+                  to_regclass('public.tk_transfers') IS NOT NULL AS t,
+                  to_regclass('public.tk_audit_logs') IS NOT NULL AS a,
+                  to_regclass('public.tk_backups') IS NOT NULL AS b,
+                  to_regclass('public.tk_app_meta') IS NOT NULL AS m,
+                  to_regclass('public.tk_closing_logs') IS NOT NULL AS c`
+        : `SELECT to_regclass('public.tk_users') IS NOT NULL AS u,
+                  to_regclass('public.tk_records') IS NOT NULL AS r,
+                  to_regclass('public.tk_transfers') IS NOT NULL AS t,
+                  to_regclass('public.tk_audit_logs') IS NOT NULL AS a,
+                  to_regclass('public.tk_backups') IS NOT NULL AS b,
+                  to_regclass('public.tk_app_meta') IS NOT NULL AS m,
+                  to_regclass('public.tk_closing_logs') IS NOT NULL AS c,
+                  to_regclass('public.idx_tk_records_updated_at') IS NOT NULL AS iru,
+                  to_regclass('public.idx_tk_records_date') IS NOT NULL AS ird,
+                  to_regclass('public.idx_tk_records_draft_branch_date') IS NOT NULL AS irdbd,
+                  to_regclass('public.idx_tk_records_status_expr') IS NOT NULL AS irse,
+                  to_regclass('public.idx_tk_transfers_updated_at') IS NOT NULL AS itu,
+                  to_regclass('public.idx_tk_transfers_sender_date') IS NOT NULL AS itsd,
+                  to_regclass('public.idx_tk_transfers_receiver_date') IS NOT NULL AS itrd,
+                  to_regclass('public.idx_tk_audit_record_ts') IS NOT NULL AS iar,
+                  to_regclass('public.idx_tk_audit_branch_ts') IS NOT NULL AS iab`;
+      const check = await target.query(checkSql);
       const row = check.rows[0];
+      const tablesPresent = Boolean(
+        row?.u && row?.r && row?.t && row?.a && row?.b && row?.m && row?.c
+      );
+      if (tablesOnly && tablesPresent) {
+        return;
+      }
       if (
-        row?.u &&
-        row?.r &&
-        row?.t &&
-        row?.a &&
-        row?.b &&
-        row?.m &&
-        row?.c &&
+        !tablesOnly &&
+        tablesPresent &&
         row?.iru &&
         row?.ird &&
         row?.irdbd &&
@@ -858,10 +969,10 @@ class UnifiedDatabase {
         return;
       }
     } catch {
-      // Proceed to DDL creation fallback if catalog check is unsupported
+      // Proceed to idempotent CREATE IF NOT EXISTS fallback if catalog check is unsupported
     }
 
-    await this.pool.query(`
+    await target.query(`
       CREATE TABLE IF NOT EXISTS tk_users (
         id TEXT PRIMARY KEY,
         username TEXT UNIQUE NOT NULL,

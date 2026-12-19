@@ -4236,6 +4236,245 @@ test('Tahap 7: Siklus hidup koneksi per-request runInRequestScope() + env.HYPERD
   }
 });
 
+test('Cloudflare Workers bootstrap: tabel dibuat bila belum ada, tk_users kosong diisi 3 akun dasar via env tanpa data dummy, aman saat request bersamaan, dan tidak menimpa akun lama', async (t) => {
+  clearAuthUserCache();
+  clearRateLimits();
+  db.resetWorkerBootstrapState();
+
+  const customOwnerUser = 'OwnerTestCF';
+  const customOwnerPass = 'OwnerSecretCF_2026!';
+  const customSompokPass = 'SompokSecretCF_2026!';
+  const customSuyudonoPass = 'SuyudonoSecretCF_2026!';
+
+  let tablesCreated = false;
+  let ddlCount = 0;
+  let userInsertCount = 0;
+  let nonUserDataInsertCount = 0;
+  let catalogCheckCount = 0;
+  let seedTxLocked = false;
+  const lockWaiters: Array<() => void> = [];
+  const storedUsers: Array<{
+    id: string;
+    username: string;
+    password_hash: string;
+    name: string;
+    email: string;
+    role: string;
+    branch: string;
+    active: boolean;
+    updated_at: string;
+  }> = [];
+
+  const acquireAdvisoryLock = async () => {
+    if (!seedTxLocked) {
+      seedTxLocked = true;
+      return;
+    }
+    await new Promise<void>((resolve) => lockWaiters.push(resolve));
+    seedTxLocked = true;
+  };
+  const releaseAdvisoryLock = () => {
+    seedTxLocked = false;
+    const next = lockWaiters.shift();
+    if (next) next();
+  };
+
+  t.mock.method(Client.prototype, 'connect', async function (this: any) {});
+  t.mock.method(Client.prototype, 'end', async function (this: any) {});
+  t.mock.method(Client.prototype, 'query', async function (this: any, sql: string, params?: any[]) {
+    const text = typeof sql === 'string' ? sql : '';
+
+    if (text.includes("to_regclass('public.tk_users')")) {
+      catalogCheckCount += 1;
+      return {
+        rows: [
+          {
+            u: tablesCreated,
+            r: tablesCreated,
+            t: tablesCreated,
+            a: tablesCreated,
+            b: tablesCreated,
+            m: tablesCreated,
+            c: tablesCreated,
+          },
+        ],
+        rowCount: 1,
+      } as any;
+    }
+    if (text.includes('CREATE TABLE IF NOT EXISTS tk_users')) {
+      ddlCount += 1;
+      tablesCreated = true;
+      return { rows: [], rowCount: 0 } as any;
+    }
+    if (text.includes('pg_advisory_xact_lock')) {
+      await acquireAdvisoryLock();
+      this.__holdsSeedLock = true;
+      return { rows: [], rowCount: 1 } as any;
+    }
+    if (text === 'COMMIT' || text === 'ROLLBACK') {
+      if (this.__holdsSeedLock) {
+        this.__holdsSeedLock = false;
+        releaseAdvisoryLock();
+      }
+      return { rows: [], rowCount: 0 } as any;
+    }
+    if (text === 'BEGIN' || text.includes('SAVEPOINT')) {
+      return { rows: [], rowCount: 0 } as any;
+    }
+    if (text.trim() === 'SELECT 1 FROM tk_users LIMIT 1') {
+      return storedUsers.length > 0 ? { rows: [{ '?column?': 1 }], rowCount: 1 } : ({ rows: [], rowCount: 0 } as any);
+    }
+    if (text.includes('INSERT INTO tk_users')) {
+      const [id, username, password_hash, name, email, role, branch, active, updated_at] = params || [];
+      const exists = storedUsers.some((u) => u.id === id || u.username.toLowerCase() === String(username).toLowerCase());
+      if (!exists) {
+        userInsertCount += 1;
+        storedUsers.push({ id, username, password_hash, name, email, role, branch, active, updated_at });
+      }
+      return { rows: [], rowCount: exists ? 0 : 1 } as any;
+    }
+    if (/INSERT INTO tk_(records|transfers|audit_logs|backups)/i.test(text)) {
+      nonUserDataInsertCount += 1;
+      return { rows: [], rowCount: 0 } as any;
+    }
+    if (text.includes('FROM tk_users') && text.includes('WHERE u.branch = $1')) {
+      const branch = params?.[0];
+      const match = storedUsers.find((u) => u.branch === branch && u.role === 'kasir' && u.active);
+      return match
+        ? ({ rows: [{ ...match, revoked_raw: null }], rowCount: 1 } as any)
+        : ({ rows: [], rowCount: 0 } as any);
+    }
+    if (text.includes('FROM tk_users') && /LOWER\((u\.)?username\)\s*=\s*\$1/.test(text)) {
+      const username = String(params?.[0] || '').toLowerCase();
+      const match = storedUsers.find((u) => u.username.toLowerCase() === username);
+      return match
+        ? ({ rows: [{ ...match, revoked_raw: null }], rowCount: 1 } as any)
+        : ({ rows: [], rowCount: 0 } as any);
+    }
+    return { rows: [], rowCount: 0 } as any;
+  });
+
+  const savedEnv = {
+    CLOUDFLARE_WORKERS: process.env.CLOUDFLARE_WORKERS,
+    NODE_ENV: process.env.NODE_ENV,
+    SKIP_DB_BOOTSTRAP: process.env.SKIP_DB_BOOTSTRAP,
+    OWNER_USERNAME: process.env.OWNER_USERNAME,
+    OWNER_PASSWORD: process.env.OWNER_PASSWORD,
+    KASIR_SOMPOK_PASSWORD: process.env.KASIR_SOMPOK_PASSWORD,
+    KASIR_SUYUDONO_PASSWORD: process.env.KASIR_SUYUDONO_PASSWORD,
+  };
+  delete process.env.SKIP_DB_BOOTSTRAP;
+  delete process.env.OWNER_USERNAME;
+  delete process.env.OWNER_PASSWORD;
+  delete process.env.KASIR_SOMPOK_PASSWORD;
+  delete process.env.KASIR_SUYUDONO_PASSWORD;
+
+  const hdEnv = {
+    NODE_ENV: 'production',
+    AUTH_SECRET: process.env.AUTH_SECRET,
+    OWNER_USERNAME: customOwnerUser,
+    OWNER_PASSWORD: customOwnerPass,
+    KASIR_SOMPOK_PASSWORD: customSompokPass,
+    KASIR_SUYUDONO_PASSWORD: customSuyudonoPass,
+    HYPERDRIVE: {
+      connectionString: 'postgres://user:pass@hd-staging.hyperdrive.local:5432/postgres',
+    },
+  };
+  const ctx = { waitUntil: () => {} };
+
+  try {
+    // 1. Dua request pertama bersamaan pada DB kosong (tabel belum ada & tk_users kosong)
+    const [sompokRes, suyudonoRes] = await Promise.all([
+      worker.fetch(
+        new Request('https://tehkota.workers.dev/api/auth/quick-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ branch: 'Sompok' }),
+        }),
+        hdEnv,
+        ctx
+      ),
+      worker.fetch(
+        new Request('https://tehkota.workers.dev/api/auth/quick-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ branch: 'Suyudono' }),
+        }),
+        hdEnv,
+        ctx
+      ),
+    ]);
+
+    assert.equal(sompokRes.status, 200);
+    assert.equal(suyudonoRes.status, 200);
+    assert.equal(storedUsers.length, 3, 'Harus tepat 3 akun dasar tanpa duplikat');
+    assert.equal(userInsertCount, 3, 'Insert akun dasar hanya terjadi sekali meskipun request bersamaan');
+    assert.equal(nonUserDataInsertCount, 0, 'Tidak boleh menyisipkan rekapan/transaksi/dummy ke Supabase');
+    assert.equal(tablesCreated, true);
+    assert.equal(ddlCount >= 1, true);
+
+    // 2. Owner login bekerja dengan OWNER_USERNAME / OWNER_PASSWORD dari env
+    const ownerRes = await worker.fetch(
+      new Request('https://tehkota.workers.dev/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: customOwnerUser, password: customOwnerPass }),
+      }),
+      hdEnv,
+      ctx
+    );
+    assert.equal(ownerRes.status, 200);
+    const ownerJson = await ownerRes.json();
+    assert.equal(ownerJson.user.role, 'admin');
+
+    // 3. Request berikutnya di isolate yang sama tidak menjalankan DDL maupun cek katalog ulang
+    const catalogBefore = catalogCheckCount;
+    const ddlBefore = ddlCount;
+    const warmRes = await worker.fetch(
+      new Request('https://tehkota.workers.dev/api/auth/quick-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ branch: 'Sompok' }),
+      }),
+      hdEnv,
+      ctx
+    );
+    assert.equal(warmRes.status, 200);
+    assert.equal(catalogCheckCount, catalogBefore, 'Tidak boleh cek katalog berulang pada request hangat');
+    assert.equal(ddlCount, ddlBefore, 'Tidak boleh menjalankan DDL berulang pada request hangat');
+
+    // 4. Isolate baru dengan tabel sudah ada & akun sudah ada -> 0 DDL dan password hash lama tidak ditimpa
+    const existingOwnerHash = storedUsers.find((u) => u.id === 'usr_owner')!.password_hash;
+    db.resetWorkerBootstrapState();
+    const ddlBeforeExisting = ddlCount;
+    const insertBeforeExisting = userInsertCount;
+    const existingRes = await worker.fetch(
+      new Request('https://tehkota.workers.dev/api/auth/quick-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ branch: 'Suyudono' }),
+      }),
+      { ...hdEnv, OWNER_PASSWORD: 'DifferentPasswordShouldNeverOverwrite!' },
+      ctx
+    );
+    assert.equal(existingRes.status, 200);
+    assert.equal(ddlCount, ddlBeforeExisting, 'Tabel sudah ada -> 0 DDL');
+    assert.equal(userInsertCount, insertBeforeExisting, 'tk_users sudah terisi -> 0 INSERT');
+    assert.equal(
+      storedUsers.find((u) => u.id === 'usr_owner')!.password_hash,
+      existingOwnerHash,
+      'Password akun lama tidak boleh ditimpa'
+    );
+  } finally {
+    db.resetWorkerBootstrapState();
+    clearRateLimits();
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
 
 
 
