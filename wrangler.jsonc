@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json.schemastore.org/wrangler.json",
+  "name": "teh-kota-app-staging",
+  "main": "api/worker.ts",
+  "compatibility_date": "2026-03-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "dist",
+    "binding": "ASSETS"
+  },
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "599c5aafed3b42da822c71d9b90b8167"
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "0 15 * * *"
+    ]
+  },
+  "vars": {
+    "NODE_ENV": "production"
+  }
+}

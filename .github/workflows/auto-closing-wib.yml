@@ -1,0 +1,24 @@
+name: Auto-Closing Rekapan 22:00 WIB (Manual Backup Trigger)
+
+on:
+  # Jadwal otomatis telah dipindahkan ke Cloudflare Workers Cron Trigger ("0 15 * * *" di wrangler.jsonc)
+  # agar tidak terjadi cron ganda. Gunakan workflow_dispatch jika ingin memicu secara manual.
+  workflow_dispatch:
+
+jobs:
+  trigger-auto-closing:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Server Auto-Closing 22:00 WIB
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$APP_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "APP_URL atau CRON_SECRET belum diset di GitHub Secrets. Lewati panggilan eksternal."
+            exit 0
+          fi
+          TARGET="${APP_URL%/}/api/cron/auto-closing"
+          curl -fsSL -X POST "$TARGET" \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            -H "Content-Type: application/json"
