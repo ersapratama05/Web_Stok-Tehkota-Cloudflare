@@ -59,8 +59,131 @@ import {
 
 dotenv.config();
 
+const MAX_JSON_BODY_BYTES = 15 * 1024 * 1024;
+const jsonTextDecoder = new TextDecoder('utf-8');
+
+function isJsonContentType(contentTypeHeader: unknown): boolean {
+  if (typeof contentTypeHeader !== 'string') return false;
+  const mediaType = contentTypeHeader.split(';', 1)[0].trim().toLowerCase();
+  return mediaType === 'application/json' || mediaType.endsWith('+json');
+}
+
+function parseJsonBodyString(rawText: string): unknown {
+  const cleaned = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
+  if (!cleaned.trim()) return {};
+  return JSON.parse(cleaned);
+}
+
+function createJsonBodyParserMiddleware(maxBytes: number) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const reqAny = req as any;
+    // Skip if already parsed by Cloudflare Workers Request API adapter (api/worker.ts)
+    if (reqAny._body === true) {
+      if (req.body === undefined) req.body = {};
+      return next();
+    }
+
+    const method = (req.method || 'GET').toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      if (req.body === undefined) req.body = {};
+      return next();
+    }
+
+    if (!isJsonContentType(req.headers['content-type'])) {
+      if (req.body === undefined) req.body = {};
+      return next();
+    }
+
+    const contentLengthRaw = req.headers['content-length'];
+    if (typeof contentLengthRaw === 'string' && contentLengthRaw.trim() !== '') {
+      const declaredLen = Number(contentLengthRaw);
+      if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+        return res.status(413).json({
+          error: 'Ukuran payload melebihi batas maksimal 15MB.',
+        });
+      }
+    }
+
+    // Fallback for Node.js IncomingMessage / Readable streams (no raw-body / iconv-lite)
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let finished = false;
+
+    const finishError = (status: number, message: string) => {
+      if (finished) return;
+      finished = true;
+      res.status(status).json({ error: message });
+    };
+
+    const onData = (chunk: Buffer | Uint8Array | string) => {
+      if (finished) return;
+      const bytes =
+        typeof chunk === 'string'
+          ? Buffer.from(chunk, 'utf8')
+          : chunk instanceof Uint8Array
+          ? chunk
+          : Buffer.from(chunk);
+      totalBytes += bytes.byteLength;
+      if (totalBytes > maxBytes) {
+        if (typeof (req as any).removeListener === 'function') {
+          (req as any).removeListener('data', onData);
+          (req as any).removeListener('end', onEnd);
+          (req as any).removeListener('error', onError);
+        }
+        if (typeof (req as any).resume === 'function') {
+          (req as any).resume();
+        }
+        return finishError(413, 'Ukuran payload melebihi batas maksimal 15MB.');
+      }
+      if (bytes.byteLength > 0) {
+        chunks.push(bytes);
+      }
+    };
+
+    const onEnd = () => {
+      if (finished) return;
+      finished = true;
+      try {
+        let combined: Uint8Array;
+        if (chunks.length === 0) {
+          combined = new Uint8Array(0);
+        } else if (chunks.length === 1) {
+          combined = chunks[0];
+        } else {
+          combined = new Uint8Array(totalBytes);
+          let offset = 0;
+          for (const part of chunks) {
+            combined.set(part, offset);
+            offset += part.byteLength;
+          }
+        }
+        const text = jsonTextDecoder.decode(combined);
+        req.body = parseJsonBodyString(text);
+        reqAny._body = true;
+        next();
+      } catch {
+        res.status(400).json({ error: 'Format JSON pada permintaan tidak valid.' });
+      }
+    };
+
+    const onError = () => {
+      finishError(400, 'Gagal membaca body permintaan.');
+    };
+
+    if (typeof (req as any).on === 'function') {
+      (req as any).on('data', onData);
+      (req as any).on('end', onEnd);
+      (req as any).on('error', onError);
+    } else {
+      req.body = {};
+      reqAny._body = true;
+      next();
+    }
+  };
+}
+
 const app = express();
-app.use(express.json({ limit: '15mb' }));
+app.use(createJsonBodyParserMiddleware(MAX_JSON_BODY_BYTES));
 
 // CORS & Strict Origin Allowlist middleware (No wildcard '*')
 function normalizeOriginUrl(raw: string): string | null {

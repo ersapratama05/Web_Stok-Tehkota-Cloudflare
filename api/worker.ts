@@ -101,6 +101,15 @@ function jsonErrorResponse(status: number, message: string): Response {
   });
 }
 
+const MAX_JSON_BODY_BYTES = 15 * 1024 * 1024;
+const utf8Decoder = new TextDecoder('utf-8');
+
+function isJsonMediaType(contentType: string | undefined): boolean {
+  if (!contentType) return false;
+  const mediaType = contentType.split(';', 1)[0].trim().toLowerCase();
+  return mediaType === 'application/json' || mediaType.endsWith('+json');
+}
+
 async function handleExpressRequest(request: Request, url: URL): Promise<Response> {
   const headersObj: Record<string, string> = {};
   const rawHeaders: string[] = [];
@@ -115,14 +124,44 @@ async function handleExpressRequest(request: Request, url: URL): Promise<Respons
   }
 
   let bodyBytes = new Uint8Array(0);
-  if (request.method !== 'GET' && request.method !== 'HEAD') {
+  let parsedBody: unknown = undefined;
+  let bodyAlreadyParsed = false;
+
+  const upperMethod = request.method.toUpperCase();
+  const hasBodyMethod = upperMethod !== 'GET' && upperMethod !== 'HEAD' && upperMethod !== 'OPTIONS';
+
+  if (hasBodyMethod) {
+    const declaredLenRaw = headersObj['content-length'];
+    if (declaredLenRaw) {
+      const declaredLen = Number(declaredLenRaw);
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_JSON_BODY_BYTES) {
+        return jsonErrorResponse(413, 'Ukuran payload melebihi batas maksimal 15MB.');
+      }
+    }
+
     const ab = await request.arrayBuffer();
     bodyBytes = new Uint8Array(ab);
-    if (bodyBytes.byteLength > 0 && !headersObj['content-length'] && !headersObj['transfer-encoding']) {
-      headersObj['content-length'] = String(bodyBytes.byteLength);
-    } else if (bodyBytes.byteLength === 0 && !headersObj['content-length'] && !headersObj['transfer-encoding']) {
-      headersObj['content-length'] = '0';
+    if (bodyBytes.byteLength > MAX_JSON_BODY_BYTES) {
+      return jsonErrorResponse(413, 'Ukuran payload melebihi batas maksimal 15MB.');
     }
+
+    if (!headersObj['content-length'] && !headersObj['transfer-encoding']) {
+      headersObj['content-length'] = String(bodyBytes.byteLength);
+    }
+
+    if (isJsonMediaType(headersObj['content-type'])) {
+      try {
+        const rawText = utf8Decoder.decode(bodyBytes);
+        const cleaned = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
+        parsedBody = cleaned.trim() ? JSON.parse(cleaned) : {};
+        bodyAlreadyParsed = true;
+      } catch {
+        return jsonErrorResponse(400, 'Format JSON pada permintaan tidak valid.');
+      }
+    }
+  } else if (upperMethod === 'GET' || upperMethod === 'HEAD' || upperMethod === 'OPTIONS') {
+    parsedBody = {};
+    bodyAlreadyParsed = true;
   }
 
   const queryObj: Record<string, string> = {};
@@ -140,7 +179,7 @@ async function handleExpressRequest(request: Request, url: URL): Promise<Respons
     read() {},
   }) as any;
 
-  if (bodyBytes.byteLength > 0) {
+  if (!bodyAlreadyParsed && bodyBytes.byteLength > 0) {
     mockReq.push(Buffer.from(bodyBytes));
   }
   mockReq.push(null);
@@ -173,6 +212,10 @@ async function handleExpressRequest(request: Request, url: URL): Promise<Respons
   mockReq.headers = headersObj;
   mockReq.rawHeaders = rawHeaders;
   mockReq.query = queryObj;
+  if (bodyAlreadyParsed) {
+    mockReq.body = parsedBody;
+    mockReq._body = true;
+  }
   mockReq.httpVersion = '1.1';
   mockReq.httpVersionMajor = 1;
   mockReq.httpVersionMinor = 1;

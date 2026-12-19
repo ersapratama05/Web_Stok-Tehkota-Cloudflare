@@ -21,5 +21,10 @@
   },
   "vars": {
     "NODE_ENV": "production"
+  },
+  "alias": {
+    "body-parser": "./api/shims/body-parser.cjs",
+    "raw-body": "./api/shims/body-parser.cjs",
+    "iconv-lite": "./api/shims/body-parser.cjs"
   }
 }
