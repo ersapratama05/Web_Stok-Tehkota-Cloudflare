@@ -24,6 +24,7 @@ import {
 } from '../src/utils/calculations';
 import { createInitialStockRows, TEH_KOTA_ITEMS } from '../src/utils/itemsList';
 import { db } from './db';
+import { isCloudflareWorkersRuntime } from './security';
 
 export interface CarryoverResult {
   hasPrevious: boolean;
@@ -134,10 +135,18 @@ export async function cascadeSubsequentRecords(
   fromDate: string,
   startStocks: RekapRecord['stocks']
 ): Promise<RekapRecord[]> {
-  const [sourceRecord, afterRecords] = await Promise.all([
-    db.getRecordByBranchDate(branch, fromDate),
-    db.getRecords({ branch, afterDate: fromDate }),
-  ]);
+  let sourceRecord: RekapRecord | undefined;
+  let afterRecords: RekapRecord[];
+  if (isCloudflareWorkersRuntime()) {
+    // Sequential queries avoid pipelining on the single per-request Hyperdrive pg.Client
+    sourceRecord = await db.getRecordByBranchDate(branch, fromDate);
+    afterRecords = await db.getRecords({ branch, afterDate: fromDate });
+  } else {
+    [sourceRecord, afterRecords] = await Promise.all([
+      db.getRecordByBranchDate(branch, fromDate),
+      db.getRecords({ branch, afterDate: fromDate }),
+    ]);
+  }
   if (sourceRecord && sourceRecord.status === 'draft') {
     return [];
   }
@@ -226,10 +235,17 @@ export async function recalculateBranchChainAfterDelete(
   branch: Branch,
   deletedDate: string
 ): Promise<RekapRecord[]> {
-  const [priorCandidates, afterRecords] = await Promise.all([
-    db.getRecords({ branch, beforeDate: deletedDate, status: 'final', limit: 1 }),
-    db.getRecords({ branch, afterDate: deletedDate }),
-  ]);
+  let priorCandidates: RekapRecord[];
+  let afterRecords: RekapRecord[];
+  if (isCloudflareWorkersRuntime()) {
+    priorCandidates = await db.getRecords({ branch, beforeDate: deletedDate, status: 'final', limit: 1 });
+    afterRecords = await db.getRecords({ branch, afterDate: deletedDate });
+  } else {
+    [priorCandidates, afterRecords] = await Promise.all([
+      db.getRecords({ branch, beforeDate: deletedDate, status: 'final', limit: 1 }),
+      db.getRecords({ branch, afterDate: deletedDate }),
+    ]);
+  }
   const priorFinalRecords = priorCandidates
     .filter((r) => r.date < deletedDate && r.status !== 'draft')
     .sort((a, b) => b.date.localeCompare(a.date));
@@ -657,14 +673,26 @@ export async function getClosingStatusSummary(
 ): Promise<ClosingStatusResponse> {
   const wib = getJakartaDateTimeParts(now);
 
-  const [allRecords, recentLogs, lastRunRaw] = await Promise.all([
-    db.getRecords({
+  let allRecords: RekapRecord[];
+  let recentLogs: ClosingLogEntry[];
+  let lastRunRaw: string | null;
+  if (isCloudflareWorkersRuntime()) {
+    allRecords = await db.getRecords({
       ...(branchFilter && branchFilter !== 'All' ? { branch: branchFilter } : {}),
       status: 'draft',
-    }),
-    db.getClosingLogs({ branch: branchFilter, limit: 30 }),
-    db.getMeta('last_auto_closing_run'),
-  ]);
+    });
+    recentLogs = await db.getClosingLogs({ branch: branchFilter, limit: 30 });
+    lastRunRaw = await db.getMeta('last_auto_closing_run');
+  } else {
+    [allRecords, recentLogs, lastRunRaw] = await Promise.all([
+      db.getRecords({
+        ...(branchFilter && branchFilter !== 'All' ? { branch: branchFilter } : {}),
+        status: 'draft',
+      }),
+      db.getClosingLogs({ branch: branchFilter, limit: 30 }),
+      db.getMeta('last_auto_closing_run'),
+    ]);
+  }
 
   let lastAutoClosingRunAt: string | null = null;
   let lastAutoClosingTrigger: string | null = null;

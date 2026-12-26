@@ -214,14 +214,30 @@ function getConfiguredAllowedOrigins(): Set<string> {
   return allowed;
 }
 
+function normalizeHostForProtocol(rawHost: string | undefined, protocol: string): string {
+  if (!rawHost) return '';
+  const first = rawHost.split(',')[0]?.trim().toLowerCase() || '';
+  if (!first) return '';
+  try {
+    return new URL(`${protocol}//${first}`).host.toLowerCase();
+  } catch {
+    return first;
+  }
+}
+
 function isOriginAllowedForRequest(origin: string, req: Request): boolean {
   const normalized = normalizeOriginUrl(origin);
   if (!normalized) return false;
 
   const originUrl = new URL(normalized);
-  const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim();
-  const requestHost = (forwardedHost || req.headers.host || '').trim().toLowerCase();
-  if (requestHost && originUrl.host.toLowerCase() === requestHost) {
+  const originHost = originUrl.host.toLowerCase();
+  const protocol = originUrl.protocol;
+  const forwardedHost = normalizeHostForProtocol(
+    req.headers['x-forwarded-host'] as string | undefined,
+    protocol
+  );
+  const directHost = normalizeHostForProtocol(req.headers.host, protocol);
+  if ((forwardedHost && originHost === forwardedHost) || (directHost && originHost === directHost)) {
     return true;
   }
 
@@ -1502,9 +1518,10 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
     // Validate gula if provided (autosave/draft non-blocking for partial mid-day sugar input; final strict)
     let normalizedGula = gulaDetail;
     if (gulaDetail) {
+      const submittedKemarin = Math.max(0, Number(gulaDetail.gulaKemarin) || 0);
       const effectiveKemarin = priorCarryover.hasPreviousGula
         ? priorCarryover.gulaKemarin
-        : Math.max(0, Number(gulaDetail.gulaKemarin) || 0);
+        : submittedKemarin;
       const candidateGula = {
         gulaAmbil: Math.max(0, Number(gulaDetail.gulaAmbil) || 0),
         gulaKemarin: effectiveKemarin,
@@ -1513,7 +1530,11 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
       };
       const check = isDraftSave ? validateGulaForDraft(candidateGula) : validateGulaDetail(candidateGula);
       if (!check.valid) {
-        return res.status(400).json({ error: check.error || 'Input gula tidak valid' });
+        const anchoredHint =
+          priorCarryover.hasPreviousGula && Math.abs(submittedKemarin - effectiveKemarin) > 0.001
+            ? ` (Catatan: Gula Kemarin dikunci otomatis ke ${effectiveKemarin} KG sesuai rekapan final sebelumnya${priorCarryover.previousDate ? ` tanggal ${priorCarryover.previousDate}` : ''}).`
+            : '';
+        return res.status(400).json({ error: `${check.error || 'Input gula tidak valid'}${anchoredHint}` });
       }
       normalizedGula = {
         ...candidateGula,
@@ -1706,7 +1727,6 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
             ]
           : changes,
       };
-      await db.appendAuditLog(auditEntry);
     }
 
     const existingLogs = targetExisting?.auditLogs || [];
@@ -1749,26 +1769,45 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
 
     await db.upsertRecord(newRecord);
 
+    if (auditEntry) {
+      try {
+        await db.appendAuditLog(auditEntry);
+      } catch (auditErr) {
+        console.warn('[Teh Kota API] Record committed but audit log write failed:', auditErr);
+      }
+    }
+
     // Jika rekapan difinalisasi manual, tandai log closing (jika pernah gagal/pending) sebagai terselesaikan
     if (!isDraftSave) {
-      const existingClosingLog = await db.getClosingLogByBranchDate(branch, date);
-      if (existingClosingLog && existingClosingLog.status !== 'success') {
-        await db.upsertClosingLog({
-          ...existingClosingLog,
-          status: 'success',
-          reason: `Diselesaikan manual oleh ${editorName}`,
-          lastAttemptAt: now,
-          resolvedAt: now,
-          resolvedBy: editorName,
-          recordId: newRecord.id,
-        });
+      try {
+        const existingClosingLog = await db.getClosingLogByBranchDate(branch, date);
+        if (existingClosingLog && existingClosingLog.status !== 'success') {
+          await db.upsertClosingLog({
+            ...existingClosingLog,
+            status: 'success',
+            reason: `Diselesaikan manual oleh ${editorName}`,
+            lastAttemptAt: now,
+            resolvedAt: now,
+            resolvedBy: editorName,
+            recordId: newRecord.id,
+          });
+        }
+      } catch (closingLogErr) {
+        console.warn('[Teh Kota API] Record committed but closing log update failed:', closingLogErr);
       }
     }
 
     // Cascade hanya dijalankan jika rekapan sudah FINAL (bukan draf berjalan)
-    const cascaded = !isDraftSave
-      ? await cascadeSubsequentRecords(branch, date, newRecord.stocks)
-      : [];
+    let cascaded: RekapRecord[] = [];
+    let cascadeWarning: string | undefined;
+    if (!isDraftSave) {
+      try {
+        cascaded = await cascadeSubsequentRecords(branch, date, newRecord.stocks);
+      } catch (cascadeErr: any) {
+        console.warn('[Teh Kota API] Record committed but cascade failed:', cascadeErr);
+        cascadeWarning = 'Rekapan tersimpan, tetapi sinkronisasi stok hari berikutnya perlu dimuat ulang.';
+      }
+    }
 
     broadcastSyncEvent({
       event: isUpdate ? 'record_updated' : 'record_created',
@@ -1801,13 +1840,16 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
 
     res.json({
       success: true,
-      message: isAutosave
+      message: cascadeWarning
+        ? cascadeWarning
+        : isAutosave
         ? 'Tersimpan otomatis ke database'
         : isUpdate
         ? 'Perubahan rekapan berhasil disimpan ke database pusat!'
         : status === 'draft'
         ? 'Draf rekapan berhasil disimpan'
         : 'Rekapan berhasil disimpan ke database pusat!',
+      ...(cascadeWarning ? { warning: cascadeWarning } : {}),
       record: newRecord,
     });
   } catch (err: any) {

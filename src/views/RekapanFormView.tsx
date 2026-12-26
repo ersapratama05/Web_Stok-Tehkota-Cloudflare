@@ -418,11 +418,36 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
       setClosedBySystemInfo(null);
 
       try {
-        // 1. Primary Source of Truth: Central Server Database
-        const res = await apiFetch(`/api/records?branch=${targetBranch}&date=${targetDate}`, {
-          signal: controller.signal,
-        });
-        if (controller.signal.aborted) return;
+        // 1. Primary Source of Truth: Central Server Database (retry once on transient 5xx/429/network hiccup)
+        let res: Response | null = null;
+        let lastFetchErr: any = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            res = await apiFetch(`/api/records?branch=${targetBranch}&date=${targetDate}`, {
+              signal: controller.signal,
+            });
+            if (controller.signal.aborted) return;
+            if (res.ok || (res.status < 500 && res.status !== 429)) {
+              break;
+            }
+          } catch (fetchErr: any) {
+            if (fetchErr?.name === 'AbortError' || controller.signal.aborted) throw fetchErr;
+            lastFetchErr = fetchErr;
+          }
+          if (attempt === 0) {
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, 800);
+              controller.signal.addEventListener('abort', () => {
+                clearTimeout(timer);
+                resolve();
+              }, { once: true });
+            });
+            if (controller.signal.aborted) return;
+          }
+        }
+        if (!res) {
+          throw lastFetchErr || new Error('Gagal terhubung ke server.');
+        }
         if (!res.ok) {
           // Do NOT silently fall through as "no server record" on HTTP errors (prevents overwriting real server data with blank form!)
           const cachedRec = getCachedRecords().find(
@@ -816,6 +841,16 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
       }
     };
   }, [activeBranch, date, loadDataForBranchAndDate]);
+
+  // Automatically clear transient loadError by re-fetching when device reconnects online
+  const prevOnlineRef = useRef<boolean>(isOnline);
+  useEffect(() => {
+    const justReconnected = !prevOnlineRef.current && isOnline;
+    prevOnlineRef.current = isOnline;
+    if (justReconnected && loadErrorRef.current && !hasUserEditedRef.current) {
+      loadDataForBranchAndDate(activeBranch, date);
+    }
+  }, [isOnline, activeBranch, date, loadDataForBranchAndDate]);
 
   // Listen for real-time synchronization events from other devices (and ignore own-tab echoes)
   useEffect(() => {
@@ -1500,10 +1535,24 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
           }
 
           if (res.ok && contentType.includes('application/json')) {
-            const resData = await res.json();
-            const savedRecord: RekapRecord = resData.record;
+            const resData = await res.json().catch(() => null);
+            const savedRecord: RekapRecord | undefined = resData?.record;
+            if (!resData || !savedRecord || typeof savedRecord !== 'object' || !savedRecord.id) {
+              setSyncStatus('error');
+              if (statusToSave === 'draft') {
+                setAutosaveState('error');
+                setAutosaveError('Respons server tidak lengkap (record kosong)');
+              }
+              if (!isAutosave) {
+                showSaveFeedback({
+                  text: 'Gagal memverifikasi penyimpanan: Server mengirim respons tidak lengkap (record kosong). Silakan coba simpan lagi.',
+                  type: 'error',
+                });
+              }
+              return false;
+            }
             // Synchronously update authoritative server timestamp BEFORE releasing the mutex
-            if (savedRecord?.updatedAt) {
+            if (savedRecord.updatedAt) {
               recordSaveCoordinator.setKnownUpdatedAt(targetKey, savedRecord.updatedAt);
             }
 
@@ -1567,22 +1616,45 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
 
             if (!isAutosave) {
               const savedWibShort = getJakartaTimeStr().slice(0, 5);
-              showSaveFeedback({
-                text:
-                  statusToSave === 'draft'
-                    ? `Draf tersimpan di SERVER pusat • ${savedWibShort} WIB`
-                    : hadServerRecordBeforeSave
-                    ? `Perubahan rekapan tersimpan di SERVER pusat • ${savedWibShort} WIB`
-                    : `Rekapan berhasil disimpan di SERVER pusat • ${savedWibShort} WIB`,
-                type: 'success',
-              });
+              if (resData?.warning) {
+                showSaveFeedback({
+                  text: `${resData.warning} • ${savedWibShort} WIB`,
+                  type: 'info',
+                });
+              } else {
+                showSaveFeedback({
+                  text:
+                    statusToSave === 'draft'
+                      ? `Draf tersimpan di SERVER pusat • ${savedWibShort} WIB`
+                      : hadServerRecordBeforeSave
+                      ? `Perubahan rekapan tersimpan di SERVER pusat • ${savedWibShort} WIB`
+                      : `Rekapan berhasil disimpan di SERVER pusat • ${savedWibShort} WIB`,
+                  type: 'success',
+                });
+              }
               if (statusToSave === 'saved' && onSavedSuccess) {
                 setTimeout(onSavedSuccess, 800);
               }
             }
             return true;
           } else {
-            const errorData = await res.json().catch(() => null);
+            let errorDetail = '';
+            if (contentType.includes('application/json')) {
+              const errorData = await res.json().catch(() => null);
+              errorDetail = typeof errorData?.error === 'string' ? errorData.error.trim() : '';
+            } else {
+              const rawText = await res.text().catch(() => '');
+              if (rawText && !/^\s*<(!doctype|html)/i.test(rawText)) {
+                errorDetail = rawText.replace(/\s+/g, ' ').trim().slice(0, 140);
+              } else if (res.ok) {
+                errorDetail = 'Server mengembalikan halaman HTML bukan data API.';
+              }
+            }
+            const statusLabel = `HTTP ${res.status}`;
+            const formattedError = errorDetail
+              ? `Gagal menyimpan (${statusLabel}): ${errorDetail}`
+              : `Gagal menyimpan (${statusLabel}): Server menolak permintaan.`;
+
             if (res.status === 401 || isAutosave) {
               saveRecordToLocal(payload);
               addToSyncQueue(payload);
@@ -1595,7 +1667,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
               }
               if (!isAutosave) {
                 showSaveFeedback({
-                  text: 'Sesi login kedaluwarsa. Data disimpan aman di antrean lokal dan akan otomatis dikirim setelah login ulang.',
+                  text: 'Sesi login kedaluwarsa (HTTP 401). Data disimpan aman di antrean lokal dan akan otomatis dikirim setelah login ulang.',
                   type: 'info',
                 });
               }
@@ -1604,28 +1676,41 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
             setSyncStatus('error');
             if (statusToSave === 'draft') {
               setAutosaveState('error');
-              setAutosaveError(errorData?.error || 'Gagal menyimpan draf otomatis');
+              setAutosaveError(formattedError);
             }
             if (!isAutosave) {
               showSaveFeedback({
-                text: errorData?.error || 'Gagal tersimpan: Server menolak penyimpanan.',
+                text: formattedError,
                 type: 'error',
               });
             }
             return false;
           }
-        } catch {
+        } catch (err: any) {
           saveRecordToLocal(payload);
           const queuedId = addToSyncQueue(payload);
           const offlineMode = typeof navigator !== 'undefined' && !navigator.onLine;
+          const errMsg = typeof err?.message === 'string' && err.message.trim() ? err.message.trim() : '';
+          const isNetworkError =
+            offlineMode ||
+            err?.name === 'TypeError' ||
+            /fetch|network|timeout|abort/i.test(errMsg);
           setSyncStatus(offlineMode ? 'offline' : 'error');
           setAutosaveState(offlineMode ? 'offline' : 'error');
-          setAutosaveError(offlineMode ? null : 'Koneksi terputus saat menyimpan');
+          setAutosaveError(
+            offlineMode
+              ? null
+              : isNetworkError
+              ? 'Koneksi terputus saat menyimpan'
+              : `Kesalahan lokal: ${errMsg.slice(0, 100) || 'Error tidak diketahui'}`
+          );
           setLastSavedTime(`${timeStr} WIB`);
           if (!isAutosave) {
             showSaveFeedback({
               text: queuedId
-                ? 'Koneksi ke server terganggu. Data sementara tersimpan di antrean HP (OFFLINE) dan belum masuk server.'
+                ? isNetworkError
+                  ? 'Koneksi ke server terganggu. Data sementara tersimpan di antrean HP (OFFLINE) dan belum masuk server.'
+                  : `Gagal menyimpan (${errMsg.slice(0, 100) || 'kesalahan tak terduga'}). Data sementara diamankan di antrean lokal.`
                 : 'Koneksi terputus DAN memori lokal browser penuh! Jangan tutup halaman ini, coba simpan lagi saat sinyal stabil.',
               type: queuedId ? 'info' : 'error',
             });
@@ -1734,9 +1819,9 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     setShowReviewModal(true);
   };
 
-  // Fast Local Draft Save (500ms debounce) so browser refreshes/offline switches never lose edits
+  // Fast Local Draft Save (500ms debounce) so browser refreshes/offline switches/load errors never lose edits
   useEffect(() => {
-    if (isLoadingRecord || isInitialLoadRef.current || !hasUserEditedRef.current || conflictModal || loadError) {
+    if (isLoadingRecord || isInitialLoadRef.current || !hasUserEditedRef.current || conflictModal) {
       return;
     }
     if (recordStatus !== 'draft' || !isValidDateStr(date)) {
@@ -1805,6 +1890,10 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
         return;
       }
 
+      if (loadErrorRef.current) {
+        return;
+      }
+
       if (!isOnlineRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
         saveRecordToLocal(draftPayload);
         const qid = addToSyncQueue(draftPayload);
@@ -1834,7 +1923,6 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     habisGula,
     isLoadingRecord,
     conflictModal,
-    loadError,
     recordStatus,
     isOnline,
     totalOmset,
@@ -2182,8 +2270,10 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
                   </>
                 ) : (
                   <>
-                    <AlertTriangle className="w-3 h-3" />
-                    <span>Gagal menyimpan</span>
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span className="truncate max-w-[200px] sm:max-w-[260px]">
+                      {autosaveError || 'Gagal menyimpan'}
+                    </span>
                   </>
                 )}
               </span>

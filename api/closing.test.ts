@@ -46,6 +46,7 @@ import {
   getCarryoverForDate,
   getClosingStatusSummary,
   isDraftEligibleForAutoClosing,
+  recalculateBranchChainAfterDelete,
   runAutoClosingCatchupIfNeeded,
   runAutoClosingJob,
 } from './closing';
@@ -4932,6 +4933,252 @@ test('Multi-device conflict guard, same-session multi-tab, idempotency & offline
       }),
     });
     assert.equal(syExt.status, 409);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Cloudflare Workers mode runs cascadeSubsequentRecords, recalculateBranchChainAfterDelete, and getClosingStatusSummary sequentially', async (t) => {
+  const prevWorkersFlag = process.env.CLOUDFLARE_WORKERS;
+  process.env.CLOUDFLARE_WORKERS = '1';
+
+  const recPrev = makeRecord({
+    id: 'rek_sompok_20261210',
+    branch: 'Sompok',
+    date: '2026-12-10',
+    status: 'saved',
+  });
+  const recCurr = makeRecord({
+    id: 'rek_sompok_20261211',
+    branch: 'Sompok',
+    date: '2026-12-11',
+    status: 'saved',
+  });
+  const recNext = makeRecord({
+    id: 'rek_sompok_20261212',
+    branch: 'Sompok',
+    date: '2026-12-12',
+    status: 'draft',
+  });
+
+  const store: MemoryStore = {
+    records: [recPrev, recCurr, recNext],
+    auditLogs: [],
+    closingLogs: [],
+    meta: {},
+    locks: new Map(),
+  };
+
+  let active = 0;
+  let maxActive = 0;
+  const track = async <T>(fn: () => Promise<T>): Promise<T> => {
+    active += 1;
+    if (active > maxActive) maxActive = active;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    try {
+      return await fn();
+    } finally {
+      active -= 1;
+    }
+  };
+
+  t.mock.method(db, 'getRecords', async (filter?: { branch?: string; date?: string; beforeDate?: string; afterDate?: string; status?: string }) =>
+    track(async () => {
+      let list = store.records.map((r) => structuredClone(r));
+      if (filter?.branch && filter.branch !== 'All') list = list.filter((r) => r.branch === filter.branch);
+      if (filter?.date) list = list.filter((r) => r.date === filter.date);
+      if (filter?.beforeDate) list = list.filter((r) => r.date < filter.beforeDate!);
+      if (filter?.afterDate) list = list.filter((r) => r.date > filter.afterDate!);
+      if (filter?.status === 'final') list = list.filter((r) => r.status !== 'draft');
+      if (filter?.status === 'draft') list = list.filter((r) => r.status === 'draft');
+      return list;
+    })
+  );
+  t.mock.method(db, 'getRecordByBranchDate', async (branch: Branch, date: string) =>
+    track(async () => {
+      const found = store.records.find((r) => r.branch === branch && r.date === date);
+      return found ? structuredClone(found) : undefined;
+    })
+  );
+  t.mock.method(db, 'getClosingLogs', async () => track(async () => []));
+  t.mock.method(db, 'getMeta', async () => track(async () => null));
+  t.mock.method(db, 'upsertRecord', async (record: RekapRecord) =>
+    track(async () => {
+      const idx = store.records.findIndex((r) => r.id === record.id);
+      if (idx >= 0) store.records[idx] = structuredClone(record);
+      else store.records.push(structuredClone(record));
+    })
+  );
+
+  try {
+    await cascadeSubsequentRecords('Sompok', '2026-12-11', recCurr.stocks);
+    await recalculateBranchChainAfterDelete('Sompok', '2026-12-11');
+    await getClosingStatusSummary('Sompok');
+    assert.equal(maxActive, 1, `Expected sequential DB access in Workers mode, got maxActive=${maxActive}`);
+  } finally {
+    if (prevWorkersFlag === undefined) delete process.env.CLOUDFLARE_WORKERS;
+    else process.env.CLOUDFLARE_WORKERS = prevWorkersFlag;
+  }
+});
+
+test('POST /api/records: handles proxy host/port CORS safely, commits record before audit log, and clarifies anchored gulaKemarin 400 error', async (t) => {
+  clearAuthUserCache();
+  clearRateLimits();
+
+  const sompokUser = {
+    id: 'usr_sompok_save_audit',
+    username: 'kasir.sompok',
+    passwordHash: 'x',
+    name: 'Kasir Sompok',
+    email: 'sompok@tehkota.com',
+    role: 'kasir' as const,
+    branch: 'Sompok' as const,
+    active: true,
+  };
+
+  const priorFinal = makeRecord({
+    id: 'rek_sompok_20261220',
+    branch: 'Sompok',
+    date: '2026-12-20',
+    status: 'saved',
+    gulaDetail: { gulaAmbil: 5, gulaKemarin: 2, sisaGula: 1, gulaCair: 0, habisGula: 6 },
+  });
+
+  const store: MemoryStore = {
+    records: [priorFinal],
+    auditLogs: [],
+    closingLogs: [],
+    meta: {},
+    locks: new Map(),
+  };
+
+  attachInMemoryDbMock(t, store);
+  t.mock.method(db, 'init', async () => {});
+  t.mock.method(db, 'getUserById', async (id: string) => (id === sompokUser.id ? sompokUser : undefined));
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const token = signSessionToken(sompokUser);
+  const baseStocks = createInitialStockRows({ CUP: 100 });
+  const gulaOk = { gulaAmbil: 5, gulaKemarin: 1, sisaGula: 2, gulaCair: 0, habisGula: 4 };
+
+  try {
+    // 1. Same-origin POST behind reverse proxy where X-Forwarded-Host differs from direct Host -> 200
+    const proxyOk = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        Origin: `http://127.0.0.1:${addr.port}`,
+        'X-Forwarded-Host': 'proxy.internal:80',
+      },
+      body: JSON.stringify({
+        branch: 'Sompok',
+        date: '2026-12-21',
+        status: 'draft',
+        clientMutationId: 'save_audit_cors_ok',
+        stocks: baseStocks,
+        omsetAkhir: 150000,
+        gulaDetail: gulaOk,
+      }),
+    });
+    assert.equal(proxyOk.status, 200);
+
+    // 2. Truly cross-origin POST -> still rejected with 403
+    const crossOriginDenied = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        Origin: 'https://evil.example.com',
+      },
+      body: JSON.stringify({
+        branch: 'Sompok',
+        date: '2026-12-21',
+        status: 'draft',
+        clientMutationId: 'save_audit_cors_bad',
+        stocks: baseStocks,
+        omsetAkhir: 150000,
+        gulaDetail: gulaOk,
+      }),
+    });
+    assert.equal(crossOriginDenied.status, 403);
+
+    // 3. Anchored gulaKemarin mismatch causing negative habisGula on FINAL save -> clear 400 hint
+    const gulaMismatch = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        branch: 'Sompok',
+        date: '2026-12-21',
+        status: 'saved',
+        clientMutationId: 'save_audit_gula_hint',
+        stocks: baseStocks,
+        omsetAkhir: 150000,
+        gulaDetail: { gulaAmbil: 1, gulaKemarin: 5, sisaGula: 4, gulaCair: 0, habisGula: 2 },
+      }),
+    });
+    assert.equal(gulaMismatch.status, 400);
+    const gulaErr = await gulaMismatch.json();
+    assert.match(String(gulaErr.error || ''), /dikunci otomatis ke 1 KG/i);
+
+    // 4. Post-commit audit log failure must NOT report a failed save
+    const origAppendAudit = db.appendAuditLog.bind(db);
+    const failAuditMock = t.mock.method(db, 'appendAuditLog', async () => {
+      throw new Error('simulated audit write failure');
+    });
+    const savedDespiteAudit = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        branch: 'Sompok',
+        date: '2026-12-22',
+        status: 'draft',
+        clientMutationId: 'save_audit_post_commit',
+        stocks: baseStocks,
+        omsetAkhir: 200000,
+        gulaDetail: gulaOk,
+      }),
+    });
+    assert.equal(savedDespiteAudit.status, 200);
+    const savedData = await savedDespiteAudit.json();
+    assert.equal(savedData.success, true);
+    assert.ok(store.records.some((r) => r.branch === 'Sompok' && r.date === '2026-12-22'));
+    failAuditMock.mock.restore();
+    t.mock.method(db, 'appendAuditLog', origAppendAudit);
+
+    // 5. Failed upsertRecord must return 500 and NOT leave a phantom audit log
+    const auditCountBefore = store.auditLogs.length;
+    const failUpsertMock = t.mock.method(db, 'upsertRecord', async () => {
+      throw new Error('simulated upsert failure');
+    });
+    const failedUpsert = await fetch(`${baseUrl}/api/records`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        branch: 'Sompok',
+        date: '2026-12-23',
+        status: 'draft',
+        clientMutationId: 'save_audit_fail_upsert',
+        stocks: baseStocks,
+        omsetAkhir: 250000,
+        gulaDetail: gulaOk,
+      }),
+    });
+    assert.equal(failedUpsert.status, 500);
+    assert.equal(store.auditLogs.length, auditCountBefore, 'Expected no phantom audit log when upsertRecord fails');
+    failUpsertMock.mock.restore();
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
