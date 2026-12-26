@@ -5,7 +5,6 @@ import { Header } from './components/Header';
 import { BottomNav, DesktopSubNav, ActiveTab } from './components/BottomNav';
 import { SplashScreen } from './components/SplashScreen';
 import { BranchLoadingScreen } from './components/BranchLoadingScreen';
-import { UpdateAvailableBanner } from './components/UpdateAvailableBanner';
 import { DashboardView } from './views/DashboardView';
 import { RekapanFormView } from './views/RekapanFormView';
 import { PengirimanView } from './views/PengirimanView';
@@ -397,7 +396,6 @@ export default function App() {
     <AppUpdateProvider>
       <AuthProvider>
         <AppContent />
-        <UpdateAvailableBanner suppress={showSplash} />
         {showSplash && <SplashScreen onFinish={() => setShowSplash(false)} />}
       </AuthProvider>
     </AppUpdateProvider>

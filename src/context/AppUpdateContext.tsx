@@ -162,49 +162,10 @@ export const AppUpdateProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     updateSWRef.current = updateSW;
   }, []);
 
-  // Periodic & visibility-driven real version checks
-  useEffect(() => {
-    const runAutoCheck = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      const now = Date.now();
-      if (now - lastAutoCheckAtRef.current < 60_000) return;
-      lastAutoCheckAtRef.current = now;
-      checkForUpdates(false);
-    };
-
-    const initialTimer = setTimeout(() => {
-      runAutoCheck();
-    }, 1800);
-
-    const interval = setInterval(() => {
-      runAutoCheck();
-    }, VERSION_CHECK_INTERVAL_MS);
-
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        runAutoCheck();
-      }
-    };
-
-    const handleOnline = () => {
-      runAutoCheck();
-    };
-
-    document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('online', handleOnline);
-
-    return () => {
-      clearTimeout(initialTimer);
-      clearInterval(interval);
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('online', handleOnline);
-    };
-  }, [checkForUpdates]);
-
+  // Auto-update prompt popup disabled for all branches & Owner.
+  // Keep PWA service worker registered for offline support; users can still check manually in ProfileView.
   const updateAvailable = hasRemoteNewerVersion || needSwRefresh;
-  const isPromptVisible =
-    updateAvailable &&
-    dismissedVersion !== latestVersion;
+  const isPromptVisible = false;
 
   const dismissUpdate = useCallback(() => {
     setDismissedUpdateVersion(latestVersion);
