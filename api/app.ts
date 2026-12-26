@@ -24,6 +24,7 @@ import {
   validateGulaDetail,
   validateGulaForDraft,
 } from '../src/utils/calculations';
+import { inspectExpenses, isValidDateStr } from '../src/utils/rekapValidation';
 import {
   AuditChangeDetail,
   AuditLogEntry,
@@ -1388,8 +1389,25 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
     if (!branch || !date) {
       return res.status(400).json({ error: 'Cabang dan tanggal wajib diisi' });
     }
+    if (!isValidDateStr(date)) {
+      return res.status(400).json({ error: 'Format tanggal tidak valid. Gunakan format YYYY-MM-DD.' });
+    }
     if (branch !== 'Sompok' && branch !== 'Suyudono') {
       return res.status(400).json({ error: 'Cabang harus Sompok atau Suyudono' });
+    }
+    if (expenses !== undefined && !Array.isArray(expenses)) {
+      return res.status(400).json({ error: 'Format daftar pengeluaran tidak valid.' });
+    }
+    if (qris !== undefined && qris !== null && qris !== '' && !Number.isFinite(Number(qris))) {
+      return res.status(400).json({ error: 'Nominal QRIS harus berupa angka valid.' });
+    }
+    if (
+      bodyOmsetAkhir !== undefined &&
+      bodyOmsetAkhir !== null &&
+      bodyOmsetAkhir !== '' &&
+      !Number.isFinite(Number(bodyOmsetAkhir))
+    ) {
+      return res.status(400).json({ error: 'Nominal Omset Akhir harus berupa angka valid.' });
     }
 
     // Strict server-side RBAC check based on verified JWT user
@@ -1508,7 +1526,8 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
       };
     }
 
-    const normalizedStocks = Array.isArray(stocks)
+    const incomingStocksValid = Array.isArray(stocks) && stocks.length > 0;
+    const normalizedStocks = incomingStocksValid
       ? stocks.map((s: any) => {
           const hasProductDetail =
             isProductSoCalculatorItem(s.name) && s.soDetail && typeof s.soDetail === 'object';
@@ -1535,10 +1554,13 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
             ...(normalizedSoDetail ? { soDetail: normalizedSoDetail } : {}),
           };
         })
+      : targetExisting && Array.isArray(targetExisting.stocks) && targetExisting.stocks.length > 0
+      ? targetExisting.stocks
       : [];
 
-    const totalPengeluaran = calculateTotalPengeluaran(expenses);
-    const qrisNum = Number(qris) || 0;
+    const sanitizedExpenses = inspectExpenses(expenses).sanitizedForSave;
+    const totalPengeluaran = calculateTotalPengeluaran(sanitizedExpenses);
+    const qrisNum = Math.max(0, Number(qris) || 0);
     const normalizeOptionalNote = (incoming: unknown, existingVal?: string): string => {
       if (incoming === undefined) return existingVal || '';
       return typeof incoming === 'string' ? incoming : String(incoming ?? '');
@@ -1713,7 +1735,7 @@ app.post('/api/records', requireAuth, async (req: AuthedRequest, res) => {
       autoClosedAt: isDraftSave ? undefined : targetExisting?.autoClosedAt,
       closingNote: isDraftSave ? undefined : targetExisting?.closingNote,
       stocks: normalizedStocks,
-      expenses,
+      expenses: sanitizedExpenses,
       totalOmset: computedTotalOmset,
       totalPengeluaran,
       qris: qrisNum,
@@ -2786,7 +2808,7 @@ app.post('/api/sync', requireAuth, wrapAsync(async (req: AuthedRequest, res) => 
         deviceId?: string;
         clientMutationId?: string;
       };
-      if (!rec.branch || !rec.date || !canAccessBranch(req.authUser!, rec.branch)) {
+      if (!rec.branch || !rec.date || !isValidDateStr(rec.date) || !canAccessBranch(req.authUser!, rec.branch)) {
         continue;
       }
 
@@ -2871,7 +2893,8 @@ app.post('/api/sync', requireAuth, wrapAsync(async (req: AuthedRequest, res) => 
       }
 
       const priorCarryover = await getCachedCarryover(rec.branch, rec.date);
-      const normalizedStocks = Array.isArray(rec.stocks)
+      const hasIncomingSyncStocks = Array.isArray(rec.stocks) && rec.stocks.length > 0;
+      const normalizedStocks = hasIncomingSyncStocks
         ? rec.stocks.map((s: any) => {
             const hasProductDetail =
               isProductSoCalculatorItem(s.name) && s.soDetail && typeof s.soDetail === 'object';
@@ -2898,9 +2921,12 @@ app.post('/api/sync', requireAuth, wrapAsync(async (req: AuthedRequest, res) => 
               ...(normalizedSoDetail ? { soDetail: normalizedSoDetail } : {}),
             };
           })
+        : existing && Array.isArray(existing.stocks) && existing.stocks.length > 0
+        ? existing.stocks
         : [];
-      const totalPengeluaran = calculateTotalPengeluaran(rec.expenses || []);
-      const qrisNum = Number(rec.qris) || 0;
+      const sanitizedSyncExpenses = inspectExpenses(rec.expenses).sanitizedForSave;
+      const totalPengeluaran = calculateTotalPengeluaran(sanitizedSyncExpenses);
+      const qrisNum = Math.max(0, Number(rec.qris) || 0);
       const hasExplicitOmsetAkhir = rec.omsetAkhir !== undefined && rec.omsetAkhir !== null;
       const omsetAkhir = hasExplicitOmsetAkhir
         ? Number(rec.omsetAkhir) || 0
@@ -2962,6 +2988,7 @@ app.post('/api/sync', requireAuth, wrapAsync(async (req: AuthedRequest, res) => 
         lastMutationId: itemMutationId,
         revisionCount: (existing?.revisionCount || 0) + (existing ? 1 : 0),
         stocks: normalizedStocks,
+        expenses: sanitizedSyncExpenses,
         totalOmset: computedTotalOmset,
         totalPengeluaran,
         qris: qrisNum,

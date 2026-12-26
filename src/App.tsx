@@ -17,6 +17,8 @@ import { Branch, BranchTransfer, DashboardStats, OwnerSummaryData, RekapRecord, 
 import { apiFetch } from './utils/api';
 import { setCachedRecords } from './utils/storage';
 import { prepareBranchWorkspace, resolveAccessibleBranch } from './utils/branchPreparation';
+import { requestProtectedAction } from './utils/unsavedGuard';
+import { UnsavedChangesModal } from './components/UnsavedChangesModal';
 import { WifiOff } from 'lucide-react';
 
 interface PrefetchedBranchData {
@@ -255,39 +257,53 @@ function AppContent() {
     );
   }
 
-  // Navigation handlers
+  // Navigation handlers (protected against unsaved changes)
   const handleNavigateToRekap = (date?: string) => {
-    setPrefetchedBranchData(null);
-    setRekapFormTargetDate(date);
-    setRekapFormTargetRecordId(undefined);
-    setActiveTab('rekapan');
+    requestProtectedAction('berpindah tanggal rekapan', () => {
+      setPrefetchedBranchData(null);
+      setRekapFormTargetDate(date);
+      setRekapFormTargetRecordId(undefined);
+      setActiveTab('rekapan');
+    });
   };
 
   const handleEditRecord = (record: RekapRecord) => {
-    setPrefetchedBranchData(null);
-    if (user.role === 'admin' || user.branch === record.branch) {
-      setActiveBranch(record.branch);
-    }
-    setRekapFormTargetDate(record.date);
-    setRekapFormTargetRecordId(record.id);
-    setActiveTab('rekapan');
+    requestProtectedAction(`membuka rekapan ${record.branch} (${record.date})`, () => {
+      setPrefetchedBranchData(null);
+      if (user.role === 'admin' || user.branch === record.branch) {
+        setActiveBranch(record.branch);
+      }
+      setRekapFormTargetDate(record.date);
+      setRekapFormTargetRecordId(record.id);
+      setActiveTab('rekapan');
+    });
   };
 
   const handleTabChange = (tab: ActiveTab) => {
-    if (tab !== 'dashboard') {
-      setPrefetchedBranchData(null);
-    }
-    if (tab === 'rekapan') {
-      setRekapFormTargetDate(undefined);
-      setRekapFormTargetRecordId(undefined);
-    }
-    setActiveTab(tab);
+    if (tab === activeTab) return;
+    const tabLabels: Record<ActiveTab, string> = {
+      dashboard: 'membuka Dashboard',
+      rekapan: 'membuka Input Rekapan',
+      pengiriman: 'membuka Pengiriman',
+      laporan: 'membuka Laporan',
+      profil: 'membuka Profil',
+    };
+    requestProtectedAction(tabLabels[tab] || 'berpindah menu', () => {
+      if (tab !== 'dashboard') {
+        setPrefetchedBranchData(null);
+      }
+      if (tab === 'rekapan') {
+        setRekapFormTargetDate(undefined);
+        setRekapFormTargetRecordId(undefined);
+      }
+      setActiveTab(tab);
+    });
   };
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col text-slate-900">
       {/* Top Header */}
-      <Header onOpenProfile={() => setActiveTab('profil')} />
+      <Header onOpenProfile={() => handleTabChange('profil')} />
 
       {/* Desktop Sub Navigation (top-pinned) */}
       <DesktopSubNav
@@ -313,8 +329,8 @@ function AppContent() {
           <DashboardView
             initialBranchData={prefetchedBranchData}
             onNavigateToRekap={handleNavigateToRekap}
-            onNavigateToLaporan={() => setActiveTab('laporan')}
-            onNavigateToPengiriman={() => setActiveTab('pengiriman')}
+            onNavigateToLaporan={() => handleTabChange('laporan')}
+            onNavigateToPengiriman={() => handleTabChange('pengiriman')}
             onViewRecordDetail={(rec) => setSelectedRecordForDetail(rec)}
           />
         )}
@@ -367,6 +383,9 @@ function AppContent() {
           }}
         />
       )}
+
+      {/* Unsaved Changes In-App Guard Modal */}
+      <UnsavedChangesModal />
     </div>
   );
 }

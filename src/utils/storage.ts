@@ -21,15 +21,17 @@ export interface SyncQueueItem {
   baseUpdatedAt?: string;
 }
 
-export function saveLocalDraft(branch: string, date: string, record: Partial<RekapRecord>): void {
+export function saveLocalDraft(branch: string, date: string, record: Partial<RekapRecord>): boolean {
   try {
     const key = `${DRAFT_PREFIX}${branch}_${date}`;
     localStorage.setItem(key, JSON.stringify({
       ...record,
       savedAt: new Date().toISOString(),
     }));
+    return true;
   } catch (err) {
     console.warn('Failed to save local draft:', err);
+    return false;
   }
 }
 

@@ -3,6 +3,7 @@ import { useAuth } from '../context/AuthContext';
 import { Branch } from '../types';
 import { Wifi, WifiOff, Clock, Store, ChevronDown, CheckCircle2, RefreshCw, AlertCircle } from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton';
+import { requestProtectedAction } from '../utils/unsavedGuard';
 
 interface HeaderProps {
   onOpenProfile: () => void;
@@ -14,26 +15,28 @@ export const Header: React.FC<HeaderProps> = ({ onOpenProfile }) => {
   const [branchDropdown, setBranchDropdown] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
 
-  const handleForceUpdate = async () => {
-    setIsUpdating(true);
-    try {
-      if ('serviceWorker' in navigator) {
-        const registrations = await navigator.serviceWorker.getRegistrations();
-        for (const reg of registrations) {
-          await reg.unregister();
+  const handleForceUpdate = () => {
+    requestProtectedAction('memperbarui dan memuat ulang aplikasi', async () => {
+      setIsUpdating(true);
+      try {
+        if ('serviceWorker' in navigator) {
+          const registrations = await navigator.serviceWorker.getRegistrations();
+          for (const reg of registrations) {
+            await reg.unregister();
+          }
         }
-      }
-      if ('caches' in window) {
-        const cacheNames = await caches.keys();
-        for (const name of cacheNames) {
-          await caches.delete(name);
+        if ('caches' in window) {
+          const cacheNames = await caches.keys();
+          for (const name of cacheNames) {
+            await caches.delete(name);
+          }
         }
+      } catch (e) {
+        console.warn('Cache clear error:', e);
       }
-    } catch (e) {
-      console.warn('Cache clear error:', e);
-    }
-    // Hard refresh with query param to bypass any intermediate proxy caches
-    window.location.href = window.location.origin + window.location.pathname + '?update=' + Date.now();
+      // Hard refresh with query param to bypass any intermediate proxy caches
+      window.location.href = window.location.origin + window.location.pathname + '?update=' + Date.now();
+    });
   };
 
   // Live real-time WIB clock (ticking every 1s)
@@ -58,8 +61,11 @@ export const Header: React.FC<HeaderProps> = ({ onOpenProfile }) => {
   }, []);
 
   const handleBranchSelect = (b: Branch) => {
-    setActiveBranch(b);
     setBranchDropdown(false);
+    if (b === activeBranch) return;
+    requestProtectedAction(`berpindah ke Cabang ${b}`, () => {
+      setActiveBranch(b);
+    });
   };
 
   const getSyncBadge = () => {

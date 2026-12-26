@@ -47,6 +47,13 @@ import {
 } from '../utils/saveCoordinator';
 import { CupModal } from '../components/CupModal';
 import { ProductSoModal } from '../components/ProductSoModal';
+import { DecimalKgInput } from '../components/DecimalKgInput';
+import {
+  buildRekapanSaveChecklist,
+  inspectExpenses,
+  isValidDateStr,
+} from '../utils/rekapValidation';
+import { registerUnsavedGuard, requestProtectedAction } from '../utils/unsavedGuard';
 import {
   Save,
   Calendar,
@@ -127,6 +134,12 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     autoClosedAt?: string;
   } | null>(null);
   const [showResetConfirm, setShowResetConfirm] = useState<boolean>(false);
+  const [showReviewModal, setShowReviewModal] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [floatingToast, setFloatingToast] = useState<{
+    text: string;
+    type: 'success' | 'error' | 'info';
+  } | null>(null);
   const [conflictModal, setConflictModal] = useState<{
     conflictType: 'duplicate_date' | 'concurrent_edit';
     message: string;
@@ -144,6 +157,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
   const localAutosaveTimerRef = useRef<NodeJS.Timeout | null>(null);
   const autosaveTimerRef = useRef<NodeJS.Timeout | null>(null);
   const followupAutosaveTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const toastTimerRef = useRef<NodeJS.Timeout | null>(null);
   const isInitialLoadRef = useRef<boolean>(true);
   const hasUserEditedRef = useRef<boolean>(false);
   const editVersionRef = useRef<number>(0);
@@ -160,6 +174,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
   const isOnlineRef = useRef<boolean>(isOnline);
   const isLoadingRecordRef = useRef<boolean>(isLoadingRecord);
   const conflictModalRef = useRef(conflictModal);
+  const loadErrorRef = useRef<string | null>(loadError);
 
   latestStocksRef.current = stocks;
   activeKeyRef.current = getRecordKey(activeBranch, date);
@@ -170,6 +185,26 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
   isOnlineRef.current = isOnline;
   isLoadingRecordRef.current = isLoadingRecord;
   conflictModalRef.current = conflictModal;
+  loadErrorRef.current = loadError;
+
+  const showSaveFeedback = useCallback(
+    (msg: { text: string; type: 'success' | 'error' | 'info' }, showToast = true) => {
+      setSaveMessage(msg);
+      if (!showToast) return;
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+      setFloatingToast(msg);
+      toastTimerRef.current = setTimeout(
+        () => {
+          setFloatingToast(null);
+          toastTimerRef.current = null;
+        },
+        msg.type === 'error' ? 7500 : 4500
+      );
+    },
+    []
+  );
 
   const markUserEdited = useCallback(() => {
     hasUserEditedRef.current = true;
@@ -193,6 +228,28 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     sisaGula,
     gulaCair,
     habisGula,
+  });
+  const saveChecklist = buildRekapanSaveChecklist({
+    branch: activeBranch,
+    date,
+    hasServerRecord,
+    isFinalUpdate: hasServerRecord && recordStatus !== 'draft',
+    isOnline,
+    loadError,
+    stocks,
+    expenses,
+    totalOmset,
+    totalPengeluaran,
+    qris,
+    omsetAkhir,
+    gulaAmbil,
+    gulaKemarin,
+    sisaGula,
+    gulaCair,
+    habisGula,
+    hasPreviousGula,
+    previousGulaIncomplete,
+    previousGulaDate,
   });
 
   // Always-fresh snapshot ref read inside queued async save tasks (never stale closure values)
@@ -325,6 +382,9 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
   // Load record or previous day carryover when branch or date changes
   const loadDataForBranchAndDate = useCallback(
     async (targetBranch: Branch, targetDate: string) => {
+      if (!isValidDateStr(targetDate)) {
+        return;
+      }
       if (loadAbortRef.current) {
         loadAbortRef.current.abort();
       }
@@ -348,6 +408,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
       hasEditedGulaKemarinRef.current = false;
       setIsLoadingRecord(true);
       isLoadingRecordRef.current = true;
+      setLoadError(null);
       setSaveMessage(null);
       setConflictModal(null);
       setAutosaveState('idle');
@@ -362,6 +423,37 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
           signal: controller.signal,
         });
         if (controller.signal.aborted) return;
+        if (!res.ok) {
+          // Do NOT silently fall through as "no server record" on HTTP errors (prevents overwriting real server data with blank form!)
+          const cachedRec = getCachedRecords().find(
+            (r) => r.branch === targetBranch && r.date === targetDate
+          );
+          const localDraftFallback = getLocalDraft(targetBranch, targetDate);
+          const fallbackRec = cachedRec || (localDraftFallback && hasMeaningfulDraftContent(localDraftFallback) ? localDraftFallback : null);
+          if (fallbackRec) {
+            setRecordId(fallbackRec.id || null);
+            setRecordStatus(fallbackRec.status || 'draft');
+            setStocks(Array.isArray(fallbackRec.stocks) && fallbackRec.stocks.length > 0 ? fallbackRec.stocks : createInitialStockRows());
+            setExpenses(fallbackRec.expenses || []);
+            setOmsetAkhir(fallbackRec.omsetAkhir || 0);
+            setQris(fallbackRec.qris || 0);
+            setCatatanGrab(fallbackRec.catatanGrab || '');
+            setCatatanBarang(fallbackRec.catatanBarang || '');
+            setNotes(fallbackRec.notes || '');
+            setGulaAmbil(fallbackRec.gulaDetail?.gulaAmbil || 0);
+            setGulaKemarin(fallbackRec.gulaDetail?.gulaKemarin || 0);
+            setSisaGula(fallbackRec.gulaDetail?.sisaGula || 0);
+            setGulaCair(fallbackRec.gulaDetail?.gulaCair || 0);
+            if (cachedRec) {
+              hasServerRecordRef.current = true;
+              setHasServerRecord(true);
+            }
+          }
+          const errText = `Gagal memuat data Cabang ${targetBranch} (${formatDateIndo(targetDate)}) dari server (HTTP ${res.status}). Penyimpanan sementara dikunci agar data lama tidak tertimpa. Tekan "Coba Muat Ulang".`;
+          setLoadError(errText);
+          showSaveFeedback({ text: errText, type: 'error' });
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
           if (controller.signal.aborted) return;
@@ -599,26 +691,76 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
         setRevisionInfo(null);
       } catch (err: any) {
         if (err?.name === 'AbortError' || controller.signal.aborted) return;
-        console.warn('Error loading record, falling back to local defaults', err);
-        const freshStocks = createInitialStockRows();
-        setStocks(freshStocks);
-        setGulaAmbil(0);
-        setGulaKemarin(0);
-        setHasPreviousGula(false);
-        setPreviousGulaIncomplete(false);
-        setPreviousGulaDate(undefined);
-        setSisaGula(0);
-        setGulaCair(0);
+        console.warn('Error loading record, using cached/draft fallback', err);
+        const cachedRec = getCachedRecords().find(
+          (r) => r.branch === targetBranch && r.date === targetDate
+        );
+        const localDraftFallback = getLocalDraft(targetBranch, targetDate);
+        const fallbackRec =
+          (localDraftFallback && hasMeaningfulDraftContent(localDraftFallback) ? localDraftFallback : null) ||
+          cachedRec ||
+          null;
+        if (fallbackRec) {
+          setRecordId(fallbackRec.id || null);
+          setRecordStatus(fallbackRec.status || 'draft');
+          setStocks(
+            Array.isArray(fallbackRec.stocks) && fallbackRec.stocks.length > 0
+              ? fallbackRec.stocks
+              : createInitialStockRows()
+          );
+          setExpenses(fallbackRec.expenses || []);
+          setOmsetAkhir(fallbackRec.omsetAkhir || 0);
+          setQris(fallbackRec.qris || 0);
+          setCatatanGrab(fallbackRec.catatanGrab || '');
+          setCatatanBarang(fallbackRec.catatanBarang || '');
+          setNotes(fallbackRec.notes || '');
+          setGulaAmbil(fallbackRec.gulaDetail?.gulaAmbil || 0);
+          setGulaKemarin(fallbackRec.gulaDetail?.gulaKemarin || 0);
+          setSisaGula(fallbackRec.gulaDetail?.sisaGula || 0);
+          setGulaCair(fallbackRec.gulaDetail?.gulaCair || 0);
+          if (cachedRec) {
+            hasServerRecordRef.current = true;
+            setHasServerRecord(true);
+          }
+          const isOfflineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+          if (!isOfflineNow) {
+            const errText = `Koneksi gagal saat memuat data server Cabang ${targetBranch} (${formatDateIndo(targetDate)}). Menampilkan salinan lokal sementara — tekan "Coba Muat Ulang" sebelum menyimpan FINAL.`;
+            setLoadError(errText);
+            showSaveFeedback({ text: errText, type: 'error' });
+          } else {
+            showSaveFeedback({
+              text: `Mode Offline: Menampilkan salinan lokal Cabang ${targetBranch} (${formatDateIndo(targetDate)}).`,
+              type: 'info',
+            });
+          }
+        } else {
+          const isOfflineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+          if (!isOfflineNow) {
+            const errText = `Koneksi gagal saat memuat data server Cabang ${targetBranch} (${formatDateIndo(targetDate)}). Penyimpanan dikunci sementara agar data lama tidak tertimpa. Tekan "Coba Muat Ulang".`;
+            setLoadError(errText);
+            showSaveFeedback({ text: errText, type: 'error' });
+          }
+          const freshStocks = createInitialStockRows();
+          setStocks(freshStocks);
+          setGulaAmbil(0);
+          setGulaKemarin(0);
+          setHasPreviousGula(false);
+          setPreviousGulaIncomplete(false);
+          setPreviousGulaDate(undefined);
+          setSisaGula(0);
+          setGulaCair(0);
+        }
       } finally {
         if (loadAbortRef.current === controller) {
           setIsLoadingRecord(false);
+          isLoadingRecordRef.current = false;
           setTimeout(() => {
             isInitialLoadRef.current = false;
           }, 0);
         }
       }
     },
-    [fetchPreviousCarryover]
+    [fetchPreviousCarryover, showSaveFeedback]
   );
 
   // Reconcile SA & ST in place when an earlier date's record changes on another device
@@ -1125,16 +1267,25 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
 
       setSyncStatus('saved');
       setLastSavedTime(`${getJakartaTimeStr()} WIB`);
-      setSaveMessage({
+      setLoadError(null);
+      hasUserEditedRef.current = false;
+      setAutosaveState('idle');
+      setAutosaveError(null);
+      showSaveFeedback({
         text: `Rekapan tanggal ${formatDateIndo(date)} berhasil dihapus dari server dan siap diisi ulang.`,
         type: 'success',
       });
     } catch (err: any) {
       setSyncStatus('error');
-      setSaveMessage({
+      showSaveFeedback({
         text: 'Gagal mereset rekapan: ' + (err.message || 'Terjadi kesalahan'),
         type: 'error',
       });
+    } finally {
+      // Critical fix: always re-enable autosave & pagehide flush after reset completes
+      setTimeout(() => {
+        isInitialLoadRef.current = false;
+      }, 0);
     }
   };
 
@@ -1161,7 +1312,10 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
         editorBranch: snap.userBranch,
         status: statusToSave,
         stocks: snap.stocks,
-        expenses: snap.expenses,
+        expenses:
+          statusToSave === 'draft'
+            ? snap.expenses
+            : inspectExpenses(snap.expenses).sanitizedForSave,
         totalOmset: snap.totalOmset,
         totalPengeluaran: snap.totalPengeluaran,
         qris: snap.qris,
@@ -1223,10 +1377,30 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
         );
         const hadServerRecordBeforeSave = hasServerRecordRef.current;
 
+        if (!isValidDateStr(snap.date)) {
+          if (!isAutosave) {
+            showSaveFeedback({
+              text: 'Tanggal rekapan tidak valid atau kosong. Pilih tanggal terlebih dahulu.',
+              type: 'error',
+            });
+          }
+          return false;
+        }
+
+        if (loadErrorRef.current && !forceOverwrite) {
+          if (!isAutosave) {
+            showSaveFeedback({
+              text: 'Data server sebelumnya gagal dimuat. Tekan "Coba Muat Ulang" terlebih dahulu agar data lama tidak tertimpa.',
+              type: 'error',
+            });
+          }
+          return false;
+        }
+
         if (isAutosave && !hasMeaningfulDraftContent(payload)) {
           removeLocalDraft(snap.branch, snap.date);
           setAutosaveState('idle');
-          return;
+          return false;
         }
 
         const validationValid = statusToSave === 'draft' ? snap.gulaDraftValid : snap.gulaValid;
@@ -1236,34 +1410,55 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
             setAutosaveState('error');
             setAutosaveError(validationError || 'Input gula tidak valid');
           } else {
-            setSaveMessage({
+            showSaveFeedback({
               text: validationError || 'Angka perhitungan gula tidak valid.',
               type: 'error',
             });
             setSectionFilter('gula');
           }
-          return;
+          return false;
         }
 
         const versionAtSave = editVersionRef.current;
         activeInFlightVersionRef.current = versionAtSave;
 
-        saveLocalDraft(snap.branch, snap.date, payload);
+        const draftStoredLocally = saveLocalDraft(snap.branch, snap.date, payload);
+        if (!draftStoredLocally && !isAutosave) {
+          showSaveFeedback({
+            text: 'Peringatan: Memori lokal browser (localStorage) penuh. Pastikan tetap terhubung ke internet agar data masuk ke server.',
+            type: 'error',
+          });
+        }
 
         if (!isOnlineRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
           saveRecordToLocal(payload);
-          addToSyncQueue(payload);
+          const queuedId = addToSyncQueue(payload);
+          if (!queuedId) {
+            setSyncStatus('error');
+            setAutosaveState('error');
+            setAutosaveError('Memori browser penuh & perangkat sedang offline');
+            if (!isAutosave) {
+              showSaveFeedback({
+                text: 'Gagal menyimpan offline: Memori lokal browser penuh! Hubungkan internet dan coba Simpan lagi.',
+                type: 'error',
+              });
+            }
+            return false;
+          }
           setSyncStatus('offline');
           setAutosaveState('offline');
           setAutosaveError(null);
           setLastSavedTime(`${timeStr} WIB`);
           if (!isAutosave) {
-            setSaveMessage({
-              text: 'Tersimpan di antrean offline sementara perangkat. Akan dikirim ke database pusat saat Online kembali.',
+            showSaveFeedback({
+              text:
+                statusToSave === 'draft'
+                  ? 'Draf HANYA tersimpan di HP (OFFLINE) — belum masuk ke server pusat. Akan dikirim otomatis saat Online.'
+                  : 'Rekapan masuk antrean HP (OFFLINE) — belum masuk ke server pusat. Akan dikirim otomatis saat Online.',
               type: 'info',
             });
           }
-          return;
+          return true;
         }
 
         if (statusToSave === 'draft') {
@@ -1284,11 +1479,11 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
             const conflictData = await res.json();
             if (isAutosave && conflictData.conflictType === 'already_finalized') {
               await loadDataForBranchAndDate(snap.branch, snap.date);
-              setSaveMessage({
+              showSaveFeedback({
                 text: 'Rekapan tanggal ini sudah berstatus FINAL di server.',
                 type: 'info',
               });
-              return;
+              return false;
             }
             setSyncStatus('error');
             if (statusToSave === 'draft') {
@@ -1301,7 +1496,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
               serverRecord: conflictData.serverRecord,
               pendingStatus: statusToSave,
             });
-            return;
+            return false;
           }
 
           if (res.ok && contentType.includes('application/json')) {
@@ -1337,6 +1532,9 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
             if (statusToSave !== 'draft') {
               removeLocalDraft(snap.branch, snap.date);
               setClosedBySystemInfo(null);
+              if (activeKeyRef.current === targetKey && Array.isArray(savedRecord?.expenses)) {
+                setExpenses(savedRecord.expenses);
+              }
             } else {
               saveLocalDraft(snap.branch, snap.date, savedRecord);
               const savedWib = `${getJakartaTimeStr().slice(0, 5)} WIB`;
@@ -1368,19 +1566,21 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
             }
 
             if (!isAutosave) {
-              setSaveMessage({
+              const savedWibShort = getJakartaTimeStr().slice(0, 5);
+              showSaveFeedback({
                 text:
                   statusToSave === 'draft'
-                    ? 'Draf berhasil disimpan ke database pusat!'
+                    ? `Draf tersimpan di SERVER pusat • ${savedWibShort} WIB`
                     : hadServerRecordBeforeSave
-                    ? 'Perubahan rekapan berhasil disimpan ke database pusat!'
-                    : 'Rekapan berhasil disimpan ke database pusat!',
+                    ? `Perubahan rekapan tersimpan di SERVER pusat • ${savedWibShort} WIB`
+                    : `Rekapan berhasil disimpan di SERVER pusat • ${savedWibShort} WIB`,
                 type: 'success',
               });
               if (statusToSave === 'saved' && onSavedSuccess) {
                 setTimeout(onSavedSuccess, 800);
               }
             }
+            return true;
           } else {
             const errorData = await res.json().catch(() => null);
             if (res.status === 401 || isAutosave) {
@@ -1394,12 +1594,12 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
                 setAutosaveError(isAutosave ? 'Sesi kedaluwarsa, draf aman di antrean lokal' : null);
               }
               if (!isAutosave) {
-                setSaveMessage({
+                showSaveFeedback({
                   text: 'Sesi login kedaluwarsa. Data disimpan aman di antrean lokal dan akan otomatis dikirim setelah login ulang.',
                   type: 'info',
                 });
               }
-              return;
+              return false;
             }
             setSyncStatus('error');
             if (statusToSave === 'draft') {
@@ -1407,30 +1607,34 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
               setAutosaveError(errorData?.error || 'Gagal menyimpan draf otomatis');
             }
             if (!isAutosave) {
-              setSaveMessage({
+              showSaveFeedback({
                 text: errorData?.error || 'Gagal tersimpan: Server menolak penyimpanan.',
                 type: 'error',
               });
             }
+            return false;
           }
         } catch {
           saveRecordToLocal(payload);
-          addToSyncQueue(payload);
+          const queuedId = addToSyncQueue(payload);
           const offlineMode = typeof navigator !== 'undefined' && !navigator.onLine;
           setSyncStatus(offlineMode ? 'offline' : 'error');
           setAutosaveState(offlineMode ? 'offline' : 'error');
           setAutosaveError(offlineMode ? null : 'Koneksi terputus saat menyimpan');
           setLastSavedTime(`${timeStr} WIB`);
           if (!isAutosave) {
-            setSaveMessage({
-              text: 'Koneksi ke server terganggu. Rekapan masuk antrean sinkronisasi lokal sementara.',
-              type: 'info',
+            showSaveFeedback({
+              text: queuedId
+                ? 'Koneksi ke server terganggu. Data sementara tersimpan di antrean HP (OFFLINE) dan belum masuk server.'
+                : 'Koneksi terputus DAN memori lokal browser penuh! Jangan tutup halaman ini, coba simpan lagi saat sinyal stabil.',
+              type: queuedId ? 'info' : 'error',
             });
           }
+          return false;
         }
       });
     },
-    [buildCurrentPayload, loadDataForBranchAndDate, onSavedSuccess, setLastSavedTime, setSyncStatus]
+    [buildCurrentPayload, loadDataForBranchAndDate, onSavedSuccess, setLastSavedTime, setSyncStatus, showSaveFeedback]
   );
 
   scheduleFollowupAutosaveRef.current = () => {
@@ -1475,9 +1679,25 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
       return;
     }
 
+    if (loadErrorRef.current && !forceOverwrite) {
+      showSaveFeedback({
+        text: 'Data server sebelumnya gagal dimuat. Tekan "Coba Muat Ulang" terlebih dahulu agar data lama tidak tertimpa.',
+        type: 'error',
+      });
+      return;
+    }
+
+    if (!isValidDateStr(latestFormStateRef.current.date)) {
+      showSaveFeedback({
+        text: 'Tanggal rekapan tidak valid atau kosong. Pilih tanggal terlebih dahulu.',
+        type: 'error',
+      });
+      return;
+    }
+
     const activeValidation = statusToSave === 'draft' ? gulaDraftValidation : gulaValidation;
     if (!activeValidation.valid) {
-      setSaveMessage({
+      showSaveFeedback({
         text: activeValidation.error || 'Angka perhitungan gula tidak valid.',
         type: 'error',
       });
@@ -1501,12 +1721,25 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     }
   };
 
-  // Fast Local Draft Save (500ms debounce) so browser refreshes/offline switches never lose edits
-  useEffect(() => {
-    if (isLoadingRecord || isInitialLoadRef.current || !hasUserEditedRef.current || conflictModal) {
+  // Trigger pre-finalization checklist modal instead of blind 1-tap FINAL save
+  const handleRequestSaveFinal = () => {
+    if (isSaving || isLoadingRecord) return;
+    if (saveChecklist.blockers.length > 0) {
+      showSaveFeedback({ text: saveChecklist.blockers[0], type: 'error' });
+      if (saveChecklist.targetSection) {
+        setSectionFilter(saveChecklist.targetSection);
+      }
       return;
     }
-    if (recordStatus !== 'draft') {
+    setShowReviewModal(true);
+  };
+
+  // Fast Local Draft Save (500ms debounce) so browser refreshes/offline switches never lose edits
+  useEffect(() => {
+    if (isLoadingRecord || isInitialLoadRef.current || !hasUserEditedRef.current || conflictModal || loadError) {
+      return;
+    }
+    if (recordStatus !== 'draft' || !isValidDateStr(date)) {
       return;
     }
 
@@ -1559,7 +1792,12 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
         return;
       }
 
-      saveLocalDraft(snap.branch, snap.date, draftPayload);
+      const savedOk = saveLocalDraft(snap.branch, snap.date, draftPayload);
+      if (!savedOk) {
+        setAutosaveState('error');
+        setAutosaveError('Memori lokal browser penuh');
+        return;
+      }
 
       if (!snap.gulaDraftValid) {
         setAutosaveState('error');
@@ -1569,10 +1807,10 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
 
       if (!isOnlineRef.current || (typeof navigator !== 'undefined' && !navigator.onLine)) {
         saveRecordToLocal(draftPayload);
-        addToSyncQueue(draftPayload);
-        setSyncStatus('offline');
-        setAutosaveState('offline');
-        setAutosaveError(null);
+        const qid = addToSyncQueue(draftPayload);
+        setSyncStatus(qid ? 'offline' : 'error');
+        setAutosaveState(qid ? 'offline' : 'error');
+        setAutosaveError(qid ? null : 'Memori lokal penuh saat offline');
       }
     }, 500);
 
@@ -1596,6 +1834,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     habisGula,
     isLoadingRecord,
     conflictModal,
+    loadError,
     recordStatus,
     isOnline,
     totalOmset,
@@ -1607,10 +1846,10 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
 
   // Server-backed Draft Autosave (Debounced 5.5s, strictly serialized with manual saves via recordSaveCoordinator)
   useEffect(() => {
-    if (isLoadingRecord || isInitialLoadRef.current || isSaving || !hasUserEditedRef.current || conflictModal) {
+    if (isLoadingRecord || isInitialLoadRef.current || isSaving || !hasUserEditedRef.current || conflictModal || loadError) {
       return;
     }
-    if (recordStatus !== 'draft') {
+    if (recordStatus !== 'draft' || !isValidDateStr(date)) {
       return;
     }
 
@@ -1656,6 +1895,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
     isLoadingRecord,
     isSaving,
     conflictModal,
+    loadError,
     recordStatus,
     isOnline,
     totalOmset,
@@ -1668,12 +1908,18 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
   // Flush unsaved draft locally + keepalive request when tab hides / closes (never races an in-flight save)
   const latestFlushRef = useRef<() => void>(() => {});
   latestFlushRef.current = () => {
-    if (isLoadingRecordRef.current || isInitialLoadRef.current || !hasUserEditedRef.current || recordStatusRef.current !== 'draft') {
+    if (
+      isLoadingRecordRef.current ||
+      isInitialLoadRef.current ||
+      !hasUserEditedRef.current ||
+      recordStatusRef.current !== 'draft' ||
+      loadErrorRef.current
+    ) {
       return;
     }
     const mutationId = generateClientMutationId();
     const { payload, snap, targetKey, nowIso } = buildCurrentPayload('draft', true, false, mutationId);
-    if (!hasMeaningfulDraftContent(payload) || !snap.gulaDraftValid) return;
+    if (!isValidDateStr(snap.date) || !hasMeaningfulDraftContent(payload) || !snap.gulaDraftValid) return;
     saveLocalDraft(snap.branch, snap.date, payload);
 
     // If a save is already in-flight for this record, only queue newer edits locally (never fire a competing POST)
@@ -1780,14 +2026,71 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
 
   useEffect(() => {
     const onPageHide = () => latestFlushRef.current();
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (hasUserEditedRef.current || manualSaveInFlightRef.current || recordSaveCoordinator.isBusy(activeKeyRef.current)) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onBeforeUnload);
+
+    const unregisterGuard = registerUnsavedGuard({
+      id: 'rekapan_form',
+      isDirty: () => hasUserEditedRef.current,
+      isSaving: () => manualSaveInFlightRef.current || recordSaveCoordinator.isBusy(activeKeyRef.current),
+      canSaveDraft: () => recordStatusRef.current === 'draft' && !loadErrorRef.current && isValidDateStr(latestFormStateRef.current.date),
+      recordLabel: () => `Cabang ${latestFormStateRef.current.branch} (${formatDateIndo(latestFormStateRef.current.date)})`,
+      saveDraftAndAllow: async () => {
+        if (localAutosaveTimerRef.current) {
+          clearTimeout(localAutosaveTimerRef.current);
+          localAutosaveTimerRef.current = null;
+        }
+        if (autosaveTimerRef.current) {
+          clearTimeout(autosaveTimerRef.current);
+          autosaveTimerRef.current = null;
+        }
+        if (followupAutosaveTimerRef.current) {
+          clearTimeout(followupAutosaveTimerRef.current);
+          followupAutosaveTimerRef.current = null;
+        }
+        const ok = await executeSerializedSave({
+          statusToSave: 'draft',
+          isAutosave: false,
+          forceOverwrite: false,
+          targetKey: activeKeyRef.current,
+        });
+        return Boolean(ok);
+      },
+      discardChanges: () => {
+        if (localAutosaveTimerRef.current) {
+          clearTimeout(localAutosaveTimerRef.current);
+          localAutosaveTimerRef.current = null;
+        }
+        if (autosaveTimerRef.current) {
+          clearTimeout(autosaveTimerRef.current);
+          autosaveTimerRef.current = null;
+        }
+        if (followupAutosaveTimerRef.current) {
+          clearTimeout(followupAutosaveTimerRef.current);
+          followupAutosaveTimerRef.current = null;
+        }
+        hasUserEditedRef.current = false;
+      },
+    });
+
     return () => {
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      unregisterGuard();
       if (followupAutosaveTimerRef.current) {
         clearTimeout(followupAutosaveTimerRef.current);
       }
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
     };
-  }, []);
+  }, [executeSerializedSave]);
 
   // Filter stocks by category and search
   const filteredStocks = stocks.filter((item) => {
@@ -1898,7 +2201,11 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
 
             <button
               type="button"
-              onClick={() => loadDataForBranchAndDate(activeBranch, date)}
+              onClick={() =>
+                requestProtectedAction('memuat ulang data server', () => {
+                  loadDataForBranchAndDate(activeBranch, date);
+                })
+              }
               className="flex items-center gap-1 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 px-3 py-1.5 rounded-lg transition"
               title="Batalkan perubahan lokal & muat ulang data terbaru dari server"
             >
@@ -1918,7 +2225,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
             {recordStatus === 'draft' && (
               <button
                 type="button"
-                disabled={isSaving}
+                disabled={isSaving || isLoadingRecord}
                 onClick={() => handleSaveRecord('draft')}
                 className="text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 px-3 py-1.5 rounded-lg transition disabled:opacity-50"
                 title="Simpan sebagai draf sekarang"
@@ -1928,8 +2235,8 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
             )}
             <button
               type="button"
-              disabled={isSaving || !gulaValidation.valid}
-              onClick={() => handleSaveRecord('saved')}
+              disabled={isSaving || isLoadingRecord}
+              onClick={handleRequestSaveFinal}
               className="flex items-center gap-1.5 text-xs font-bold text-white bg-emerald-800 hover:bg-emerald-700 px-3.5 py-1.5 rounded-lg shadow-sm transition active:scale-95 disabled:opacity-50"
             >
               <Save className="w-3.5 h-3.5" />
@@ -1937,6 +2244,23 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Critical Server Load Error Banner (prevents blind overwrite of existing server record) */}
+        {loadError && (
+          <div className="p-3.5 rounded-xl text-xs bg-rose-50 text-rose-950 border border-rose-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2 font-semibold">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{loadError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => loadDataForBranchAndDate(activeBranch, date)}
+              className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] shrink-0 self-start sm:self-auto"
+            >
+              Coba Muat Ulang
+            </button>
+          </div>
+        )}
 
         {recordStatus !== 'draft' && hasServerRecord && (
           <div className="p-3 rounded-xl text-xs bg-emerald-50 text-emerald-950 border border-emerald-300 flex items-center gap-2 font-semibold">
@@ -1958,7 +2282,13 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
                 <input
                   type="date"
                   value={date}
-                  onChange={(e) => setDate(e.target.value)}
+                  onChange={(e) => {
+                    const nextDate = e.target.value;
+                    if (!isValidDateStr(nextDate) || nextDate === date) return;
+                    requestProtectedAction(`berpindah ke tanggal ${formatDateIndo(nextDate)}`, () => {
+                      setDate(nextDate);
+                    });
+                  }}
                   className="w-full pl-9 pr-3 py-2 text-xs sm:text-sm font-semibold rounded-xl border border-slate-300 focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 outline-none"
                 />
                 <Calendar className="w-4 h-4 text-slate-600 absolute left-3 top-2.5" />
@@ -1967,7 +2297,13 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
             <div className="flex items-end gap-1.5 pt-4">
               <button
                 type="button"
-                onClick={() => setDate(getYesterdayDateStr())}
+                onClick={() => {
+                  const yest = getYesterdayDateStr();
+                  if (date === yest) return;
+                  requestProtectedAction(`berpindah ke tanggal kemarin (${formatDateIndo(yest)})`, () => {
+                    setDate(yest);
+                  });
+                }}
                 className={`px-3 py-2 rounded-xl text-xs font-bold border transition ${
                   date === getYesterdayDateStr()
                     ? 'bg-emerald-800 text-white border-emerald-800'
@@ -1978,7 +2314,13 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setDate(getTodayDateStr())}
+                onClick={() => {
+                  const tod = getTodayDateStr();
+                  if (date === tod) return;
+                  requestProtectedAction(`berpindah ke hari ini (${formatDateIndo(tod)})`, () => {
+                    setDate(tod);
+                  });
+                }}
                 className={`px-3 py-2 rounded-xl text-xs font-bold border transition ${
                   date === getTodayDateStr()
                     ? 'bg-emerald-800 text-white border-emerald-800'
@@ -2001,7 +2343,12 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
                   key={b}
                   type="button"
                   disabled={user?.role !== 'admin' && user?.branch !== b}
-                  onClick={() => setActiveBranch(b)}
+                  onClick={() => {
+                    if (b === activeBranch) return;
+                    requestProtectedAction(`berpindah ke Cabang ${b}`, () => {
+                      setActiveBranch(b);
+                    });
+                  }}
                   className={`py-2 px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 transition ${
                     activeBranch === b
                       ? 'bg-emerald-50 border-emerald-700 text-emerald-900 shadow-sm'
@@ -2037,7 +2384,11 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
             </div>
             <button
               type="button"
-              onClick={() => setDate(pendingPreviousDate)}
+              onClick={() =>
+                requestProtectedAction(`membuka draf ${pendingPreviousDate}`, () => {
+                  setDate(pendingPreviousDate);
+                })
+              }
               className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] shrink-0 self-start sm:self-auto"
             >
               Buka Draf {pendingPreviousDate}
@@ -2068,23 +2419,47 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
         {/* Quick Section Tabs (including dedicated Rekapan Gula focus) */}
         <div className="flex items-center gap-1.5 overflow-x-auto pt-2 border-t border-slate-100 custom-scrollbar">
           {[
-            { id: 'all', label: 'Semua Bagian' },
-            { id: 'stok', label: 'Tabel Stok' },
-            { id: 'pengeluaran', label: 'Pengeluaran' },
-            { id: 'gula', label: 'Rekapan Gula' },
-            { id: 'keuangan', label: 'Keuangan Akhir' },
+            { id: 'all', label: 'Semua Bagian', badge: null as 'error' | 'warn' | null },
+            {
+              id: 'stok',
+              label: 'Tabel Stok',
+              badge: saveChecklist.negativeStockCount > 0 ? ('warn' as const) : null,
+            },
+            {
+              id: 'pengeluaran',
+              label: 'Pengeluaran',
+              badge: saveChecklist.expenseIssuesCount > 0 ? ('warn' as const) : null,
+            },
+            {
+              id: 'gula',
+              label: 'Rekapan Gula',
+              badge: !gulaValidation.valid
+                ? ('error' as const)
+                : gulaValidation.warning
+                ? ('warn' as const)
+                : null,
+            },
+            { id: 'keuangan', label: 'Keuangan Akhir', badge: null },
           ].map((sec) => (
             <button
               key={sec.id}
               type="button"
               onClick={() => setSectionFilter(sec.id as any)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition inline-flex items-center gap-1.5 ${
                 sectionFilter === sec.id
                   ? 'bg-emerald-800 text-white shadow-xs'
                   : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
               }`}
             >
-              {sec.label}
+              <span>{sec.label}</span>
+              {sec.badge && (
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    sec.badge === 'error' ? 'bg-rose-500' : 'bg-amber-400'
+                  }`}
+                  title={sec.badge === 'error' ? 'Ada error yang harus diperbaiki' : 'Perlu diperiksa'}
+                />
+              )}
             </button>
           ))}
         </div>
@@ -2267,6 +2642,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
                           min="0"
                           step="1"
                           value={row.inQty === 0 ? '' : row.inQty}
+                          onWheel={(e) => e.currentTarget.blur()}
                           onChange={(e) => handleStockChange(row.name, 'inQty', Number(e.target.value))}
                           placeholder="0"
                           className="w-full px-2 py-1.5 text-right font-mono font-semibold rounded-lg border border-slate-200 focus:ring-1 focus:ring-emerald-600 outline-none bg-white tabular-nums hover:border-slate-300"
@@ -2280,6 +2656,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
                           min="0"
                           step="1"
                           value={row.outQty === 0 ? '' : row.outQty}
+                          onWheel={(e) => e.currentTarget.blur()}
                           onChange={(e) => handleStockChange(row.name, 'outQty', Number(e.target.value))}
                           placeholder="0"
                           className="w-full px-2 py-1.5 text-right font-mono font-semibold rounded-lg border border-slate-200 focus:ring-1 focus:ring-emerald-600 outline-none bg-white tabular-nums hover:border-slate-300"
@@ -2321,6 +2698,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
                             min="0"
                             step="1"
                             value={row.so === null || row.so === undefined ? '' : row.so}
+                            onWheel={(e) => e.currentTarget.blur()}
                             onChange={(e) => handleStockChange(row.name, 'so', e.target.value)}
                             placeholder="-"
                             className="w-full px-2 py-1.5 text-right font-mono font-semibold rounded-lg border border-emerald-200 focus:ring-1 focus:ring-emerald-600 outline-none bg-white tabular-nums hover:border-emerald-300 text-emerald-950"
@@ -2366,49 +2744,70 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
               Belum ada pengeluaran hari ini. Tekan "Tambah Baris" jika ada pengeluaran kasir.
             </div>
           ) : (
-            expenses.map((item, index) => (
-              <div
-                key={item.id}
-                className="flex items-center gap-2.5 bg-slate-50 p-2.5 rounded-xl border border-slate-200/80"
-              >
-                <span className="text-xs font-bold text-slate-600 w-6 text-center">
-                  #{index + 1}
-                </span>
-
-                <div className="flex-1">
-                  <input
-                    type="text"
-                    value={item.name}
-                    onChange={(e) => handleExpenseChange(item.id, 'name', e.target.value)}
-                    placeholder="Contoh: Es Batu Kristal (3 sak)"
-                    className="w-full px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 focus:ring-1 focus:ring-emerald-600 outline-none bg-white"
-                  />
-                </div>
-
-                <div className="w-36 sm:w-44 relative">
-                  <span className="absolute left-2.5 top-2 text-xs text-slate-600 font-bold">
-                    Rp
-                  </span>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    value={item.amount === 0 ? '' : formatNumberId(item.amount)}
-                    onChange={(e) => handleExpenseChange(item.id, 'amount', parseRupiahInput(e.target.value))}
-                    placeholder="0"
-                    className="w-full pl-8 pr-3 py-1.5 text-xs font-mono font-bold text-slate-800 rounded-lg border border-slate-300 focus:ring-1 focus:ring-emerald-600 outline-none bg-white text-right tabular-nums"
-                  />
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => handleDeleteExpenseRow(item.id)}
-                  className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition"
-                  title="Hapus baris pengeluaran ini"
+            expenses.map((item, index) => {
+              const trimmedName = (item.name || '').trim();
+              const isEmptyRow = !trimmedName && item.amount === 0;
+              const isMissingName = !trimmedName && item.amount > 0;
+              const isZeroAmount = Boolean(trimmedName) && item.amount === 0;
+              return (
+                <div
+                  key={item.id}
+                  className={`p-2.5 rounded-xl border space-y-1 ${
+                    isMissingName || isZeroAmount
+                      ? 'bg-amber-50/70 border-amber-300'
+                      : 'bg-slate-50 border-slate-200/80'
+                  }`}
                 >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            ))
+                  <div className="flex items-center gap-2.5">
+                    <span className="text-xs font-bold text-slate-600 w-6 text-center">
+                      #{index + 1}
+                    </span>
+
+                    <div className="flex-1">
+                      <input
+                        type="text"
+                        value={item.name}
+                        onChange={(e) => handleExpenseChange(item.id, 'name', e.target.value)}
+                        placeholder="Contoh: Es Batu Kristal (3 sak)"
+                        className="w-full px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 focus:ring-1 focus:ring-emerald-600 outline-none bg-white"
+                      />
+                    </div>
+
+                    <div className="w-36 sm:w-44 relative">
+                      <span className="absolute left-2.5 top-2 text-xs text-slate-600 font-bold">
+                        Rp
+                      </span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={item.amount === 0 ? '' : formatNumberId(item.amount)}
+                        onChange={(e) => handleExpenseChange(item.id, 'amount', parseRupiahInput(e.target.value))}
+                        placeholder="0"
+                        className="w-full pl-8 pr-3 py-1.5 text-xs font-mono font-bold text-slate-800 rounded-lg border border-slate-300 focus:ring-1 focus:ring-emerald-600 outline-none bg-white text-right tabular-nums"
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteExpenseRow(item.id)}
+                      className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition"
+                      title="Hapus baris pengeluaran ini"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                  {(isMissingName || isZeroAmount || isEmptyRow) && (
+                    <p className="pl-8 text-[11px] font-semibold text-amber-800">
+                      {isMissingName
+                        ? 'Keterangan pengeluaran belum diisi.'
+                        : isZeroAmount
+                        ? 'Nominal pengeluaran masih Rp 0.'
+                        : 'Baris kosong (akan dibersihkan otomatis saat Simpan Rekapan).'}
+                    </p>
+                  )}
+                </div>
+              );
+            })
           )}
         </div>
 
@@ -2463,14 +2862,11 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
               1. Ambil (KG)
             </label>
             <div className="relative">
-              <input
-                type="number"
-                step="any"
-                min="0"
-                value={gulaAmbil === 0 ? '' : gulaAmbil}
-                onChange={(e) => {
+              <DecimalKgInput
+                value={gulaAmbil}
+                onChangeValue={(val) => {
                   markUserEdited();
-                  setGulaAmbil(Math.max(0, parseFloat(e.target.value) || 0));
+                  setGulaAmbil(val);
                 }}
                 placeholder="0"
                 className="w-full pl-3 pr-10 py-2 text-sm font-mono font-bold text-slate-900 rounded-lg border border-slate-300 focus:ring-2 focus:ring-emerald-600 outline-none bg-white text-right tabular-nums"
@@ -2503,15 +2899,12 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
               </span>
             </div>
             <div className="relative">
-              <input
-                type="number"
-                step="any"
-                min="0"
-                value={gulaKemarin === 0 ? '' : gulaKemarin}
-                onChange={(e) => {
+              <DecimalKgInput
+                value={gulaKemarin}
+                onChangeValue={(val) => {
                   markUserEdited();
                   hasEditedGulaKemarinRef.current = true;
-                  setGulaKemarin(Math.max(0, parseFloat(e.target.value) || 0));
+                  setGulaKemarin(val);
                 }}
                 placeholder="0"
                 className="w-full pl-3 pr-10 py-2 text-sm font-mono font-bold text-slate-900 rounded-lg border border-slate-300 focus:ring-2 focus:ring-emerald-600 outline-none bg-white text-right tabular-nums"
@@ -2529,14 +2922,11 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
               3. Sisa Gula Fisik (KG)
             </label>
             <div className="relative">
-              <input
-                type="number"
-                step="any"
-                min="0"
-                value={sisaGula === 0 ? '' : sisaGula}
-                onChange={(e) => {
+              <DecimalKgInput
+                value={sisaGula}
+                onChangeValue={(val) => {
                   markUserEdited();
-                  setSisaGula(Math.max(0, parseFloat(e.target.value) || 0));
+                  setSisaGula(val);
                 }}
                 placeholder="0"
                 className="w-full pl-3 pr-10 py-2 text-sm font-mono font-bold text-slate-900 rounded-lg border border-slate-300 focus:ring-2 focus:ring-emerald-600 outline-none bg-white text-right tabular-nums"
@@ -2554,14 +2944,11 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
               4. Gula Cair (KG)
             </label>
             <div className="relative">
-              <input
-                type="number"
-                step="any"
-                min="0"
-                value={gulaCair === 0 ? '' : gulaCair}
-                onChange={(e) => {
+              <DecimalKgInput
+                value={gulaCair}
+                onChangeValue={(val) => {
                   markUserEdited();
-                  setGulaCair(Math.max(0, parseFloat(e.target.value) || 0));
+                  setGulaCair(val);
                 }}
                 placeholder="0"
                 className="w-full pl-3 pr-10 py-2 text-sm font-mono font-bold text-slate-900 rounded-lg border border-slate-300 focus:ring-2 focus:ring-emerald-600 outline-none bg-white text-right tabular-nums"
@@ -2803,7 +3190,7 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
             {recordStatus === 'draft' && (
               <button
                 type="button"
-                disabled={isSaving}
+                disabled={isSaving || isLoadingRecord}
                 onClick={() => handleSaveRecord('draft')}
                 className="px-3 sm:px-4 py-2.5 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold transition disabled:opacity-50"
               >
@@ -2812,8 +3199,8 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
             )}
             <button
               type="button"
-              disabled={isSaving || !gulaValidation.valid}
-              onClick={() => handleSaveRecord('saved')}
+              disabled={isSaving || isLoadingRecord}
+              onClick={handleRequestSaveFinal}
               className="flex items-center gap-2 px-4 sm:px-6 py-2.5 rounded-xl bg-[#064e3b] hover:bg-[#047857] text-white text-xs sm:text-sm font-bold shadow-md hover:shadow-lg transition active:scale-95 disabled:opacity-50"
             >
               <Save className="w-4 h-4" />
@@ -2822,6 +3209,142 @@ export const RekapanFormView: React.FC<RekapanFormViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Floating Feedback Toast (always visible right above the sticky bottom action bar) */}
+      {floatingToast && (
+        <div className="fixed bottom-36 md:bottom-20 left-3 right-3 sm:left-auto sm:right-6 sm:max-w-md z-40">
+          <div
+            className={`p-3 rounded-xl border shadow-xl text-xs font-bold flex items-start justify-between gap-2.5 ${
+              floatingToast.type === 'success'
+                ? 'bg-emerald-900 text-white border-emerald-700'
+                : floatingToast.type === 'error'
+                ? 'bg-rose-700 text-white border-rose-500'
+                : 'bg-slate-900 text-white border-slate-700'
+            }`}
+          >
+            <div className="flex items-start gap-2 leading-relaxed">
+              {floatingToast.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+              )}
+              <span>{floatingToast.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFloatingToast(null)}
+              className="text-white/80 hover:text-white px-1 font-bold shrink-0"
+              aria-label="Tutup pemberitahuan"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Pre-Finalization Review Modal (Anti-Human-Error Check) */}
+      {showReviewModal && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md bg-white rounded-2xl p-5 shadow-2xl border border-slate-200 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div>
+              <h3 className="text-base font-bold text-slate-900">
+                {saveChecklist.summary.isFinalUpdate
+                  ? 'Konfirmasi Simpan Perubahan Rekapan'
+                  : 'Periksa Ringkasan Sebelum Simpan FINAL'}
+              </h3>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Cabang <strong>{saveChecklist.summary.branch}</strong> •{' '}
+                <strong
+                  className={
+                    saveChecklist.summary.isToday ? 'text-emerald-800' : 'text-amber-700 underline'
+                  }
+                >
+                  {saveChecklist.summary.dateLabel}
+                </strong>
+                {!saveChecklist.summary.isToday && (
+                  <span className="ml-1.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+                    Bukan Hari Ini
+                  </span>
+                )}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 text-xs bg-slate-50 p-3 rounded-xl border border-slate-200">
+              <div>
+                <span className="text-[10px] text-slate-500 uppercase font-bold block">Omset Kotor</span>
+                <span className="font-mono font-bold text-slate-900 tabular-nums">
+                  {formatRupiah(saveChecklist.summary.totalOmset)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-500 uppercase font-bold block">Pengeluaran</span>
+                <span className="font-mono font-bold text-rose-700 tabular-nums">
+                  {formatRupiah(saveChecklist.summary.totalPengeluaran)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-500 uppercase font-bold block">QRIS</span>
+                <span className="font-mono font-bold text-blue-800 tabular-nums">
+                  {formatRupiah(saveChecklist.summary.qris)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-500 uppercase font-bold block">Omset Bersih</span>
+                <span className="font-mono font-extrabold text-emerald-800 tabular-nums">
+                  {formatRupiah(saveChecklist.summary.omsetAkhir)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-500 uppercase font-bold block">Gula Habis</span>
+                <span className="font-mono font-bold text-slate-900 tabular-nums">
+                  {saveChecklist.summary.habisGula} KG
+                </span>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-500 uppercase font-bold block">SO Fisik Terisi</span>
+                <span className="font-mono font-bold text-slate-900 tabular-nums">
+                  {saveChecklist.summary.filledSoCount} / {saveChecklist.summary.totalStockCount} barang
+                </span>
+              </div>
+            </div>
+
+            {saveChecklist.warnings.length > 0 && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 space-y-1.5">
+                <div className="text-xs font-bold text-amber-900 flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>Perlu Diperiksa ({saveChecklist.warnings.length}):</span>
+                </div>
+                <ul className="list-disc pl-4 space-y-1 text-[11px] text-amber-950 leading-relaxed">
+                  {saveChecklist.warnings.map((w, idx) => (
+                    <li key={idx}>{w}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowReviewModal(false)}
+                className="flex-1 py-2.5 px-3 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-50 text-xs font-bold"
+              >
+                Periksa Lagi
+              </button>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => {
+                  setShowReviewModal(false);
+                  handleSaveRecord('saved');
+                }}
+                className="flex-1 py-2.5 px-3 rounded-xl bg-[#064e3b] hover:bg-[#047857] text-white text-xs font-bold shadow-md disabled:opacity-50"
+              >
+                {saveChecklist.summary.isFinalUpdate ? 'Ya, Simpan Perubahan' : 'Ya, Simpan Rekapan'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* CUP Special Calculation Modal */}
       {isCupModalOpen && (

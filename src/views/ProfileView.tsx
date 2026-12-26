@@ -7,6 +7,7 @@ import {
   User as AppUser,
 } from '../types';
 import { apiFetch } from '../utils/api';
+import { requestProtectedAction } from '../utils/unsavedGuard';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { APP_VERSION, APP_RELEASE_DATE, RELEASE_HISTORY } from '../utils/version';
@@ -362,8 +363,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onLogout }) => {
   };
 
   const handleLogoutClick = () => {
-    logout();
-    onLogout();
+    requestProtectedAction('keluar dari akun', () => {
+      logout();
+      onLogout();
+    });
   };
 
   return (
